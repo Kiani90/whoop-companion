@@ -18,7 +18,9 @@ const commandSetAlarmTime = 66;
 const commandGetAlarmTime = 67;
 const commandRunAlarm = 68;
 const commandDisableAlarm = 69;
-const commandRunHapticsPattern = 79;
+const commandRunHapticsPattern = 0x13;
+const commandRunHapticsPatternFallback = 0x4f;
+const alarmSlotIndex = 1;
 const commandSendHistoricalData = 22;
 const commandHistoricalDataResult = 23;
 const commandGetHelloHarvard = 35;
@@ -304,19 +306,30 @@ Uint8List buildSendHistoricalData() =>
     buildFd4bCommand(commandSendHistoricalData, [0]);
 
 Uint8List buildSetAlarmTime(DateTime whenUtc) {
-  final payload = ByteData(4)
+  final timestamp = ByteData(4)
     ..setUint32(
       0,
       whenUtc.toUtc().millisecondsSinceEpoch ~/ 1000,
       Endian.little,
     );
-  return buildFd4bCommand(commandSetAlarmTime, payload.buffer.asUint8List());
+  return buildFd4bCommand(commandSetAlarmTime, [
+    alarmSlotIndex,
+    ...timestamp.buffer.asUint8List(),
+    0,
+  ]);
 }
 
-Uint8List buildDisableAlarm() => buildFd4bCommand(commandDisableAlarm);
+Uint8List buildDisableAlarm() =>
+    buildFd4bCommand(commandDisableAlarm, [alarmSlotIndex]);
+
+Uint8List buildRunHapticsPatternCommand({int patternId = 1}) =>
+    buildFd4bCommand(commandRunHapticsPattern, [patternId, 0, 0, 0]);
+
+Uint8List buildRunHapticsPatternFallbackCommand({int patternId = 1}) =>
+    buildFd4bCommand(commandRunHapticsPatternFallback, [patternId, 0, 0, 0]);
 
 Uint8List buildRunHapticPattern({int patternId = 1}) =>
-    buildFd4bCommand(commandRunHapticsPattern, [patternId, 0, 0, 0]);
+    buildRunHapticsPatternCommand(patternId: patternId);
 
 Uint8List buildRunAlarm() => buildFd4bCommand(commandRunAlarm);
 

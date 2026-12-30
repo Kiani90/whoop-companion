@@ -33,8 +33,9 @@ import 'circadian_planner_panel.dart';
 import 'live_workout_coach.dart';
 import 'lab_vault_panel.dart';
 import 'metabolic_panel.dart';
-import 'progress_ring.dart';
 import 'report_backup_panel.dart';
+import 'screens/sleep_detail_screen.dart';
+import 'screens/today_dashboard_screen.dart';
 import 'trend_chart.dart';
 import 'theme/app_theme.dart';
 import 'widgets/premium_components.dart';
@@ -153,6 +154,7 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
   HeartRateSample? _latestHr;
   int? _batteryPercent;
   Fd4bCommandResponse? _lastFd4bResponse;
+  String? _hapticCommandStatus;
   double? _latestStrain;
   double _latestRestingHeartRate = 55;
   final List<Position> _routePositions = [];
@@ -316,7 +318,18 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
         setState(() => _status = 'Done');
       }
     } catch (error) {
-      if (mounted) setState(() => _status = 'Error: $error');
+      if (mounted) {
+        setState(() {
+          _status = 'Error: $error';
+          final message = error.toString().toLowerCase();
+          if (message.contains('os-level bond') ||
+              message.contains('insufficientauthentication') ||
+              message.contains('insufficientencryption')) {
+            _hapticCommandStatus =
+                'iOS OS Bond Required — pair once in official WHOOP app without forgetting in iOS Bluetooth Settings';
+          }
+        });
+      }
     }
   }
 
@@ -416,6 +429,7 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
     _commandResponseSubscription = service.commandResponses.listen((frame) {
       if (![
         commandRunHapticsPattern,
+        commandRunHapticsPatternFallback,
         commandSetAlarmTime,
         commandGetAlarmTime,
         commandDisableAlarm,
@@ -425,7 +439,14 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
         return;
       }
       if (mounted) {
-        setState(() => _lastFd4bResponse = frame);
+        setState(() {
+          _lastFd4bResponse = frame;
+          if (frame.opcode == commandRunHapticsPattern ||
+              frame.opcode == commandRunHapticsPatternFallback) {
+            _hapticCommandStatus =
+                frame.acknowledged ? 'HAPTICS_FIRED / ACK' : 'NACK';
+          }
+        });
       }
     });
     await _singleTapSubscription?.cancel();
@@ -1052,81 +1073,33 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
                     ),
               ),
               const SizedBox(height: 16),
-              Row(
-                children: [
-                  Expanded(
-                    child: ProgressRing(
-                      label: 'Recovery',
-                      value: data.recoveryScore?.toDouble(),
-                      detail: data.recoveryScore == null
-                          ? 'Need more HRV data'
-                          : 'estimated / 100',
-                      color: AppTheme.emerald,
-                      glow: data.recoveryScore != null,
-                    ),
-                  ),
-                  const SizedBox(width: 8),
-                  Expanded(
-                    child: ProgressRing(
-                      label: 'Strain',
-                      value: data.strain,
-                      maxValue: 21,
-                      detail: data.hasStrainSamples
-                          ? 'of 21'
-                          : 'No strap HR samples today',
-                      color: AppTheme.amber,
-                    ),
-                  ),
-                  const SizedBox(width: 8),
-                  Expanded(
-                    child: ProgressRing(
-                      label: 'Sleep',
-                      value: data.sleepHours == null
-                          ? null
-                          : (data.sleepHours! / _sleepGoalHours * 100),
-                      maxValue: 100,
-                      detail: data.sleepHours == null
-                          ? 'No sleep-stage data'
-                          : '${data.sleepHours!.toStringAsFixed(1)} / ${_sleepGoalHours.toStringAsFixed(0)} h',
-                      color: AppTheme.violet,
-                    ),
-                  ),
-                ],
+              TodayDashboardScreen(
+                recovery: data.recoveryScore,
+                strain: data.strain,
+                sleepPerformance: data.sleepHours == null
+                    ? null
+                    : (data.sleepHours! / 7.5 * 100).clamp(0, 100).toDouble(),
+                heartRate: data.heartRate,
+                sleepHours: data.sleepHours,
+                factors: _todayRecoveryFactors(data),
+                zoneMinutes: _todayZoneMinutes(data),
+                sleepDebtMinutes: _healthSleepDebtMinutes(),
+                bedtime: _bedtime,
+                wakeWindowStart: _plannedAlarm()
+                    .toLocal()
+                    .subtract(const Duration(minutes: 30)),
+                wakeWindowEnd:
+                    _plannedAlarm().toLocal().add(const Duration(minutes: 30)),
+                activeCalories: _healthValueByName('active_energy'),
+                onOpenSleep: () {
+                  HapticFeedback.lightImpact();
+                  setState(() {
+                    _tab = 1;
+                    _healthSection = _HealthSection.sleep;
+                  });
+                },
               ),
-              const SizedBox(height: 16),
-              GlassCard(
-                padding: const EdgeInsets.all(16),
-                child: Row(
-                  children: [
-                    Container(
-                      width: 42,
-                      height: 42,
-                      decoration: BoxDecoration(
-                        color: AppTheme.violet.withAlpha(28),
-                        borderRadius: BorderRadius.circular(14),
-                      ),
-                      child: const Icon(Icons.bedtime, color: AppTheme.violet),
-                    ),
-                    const SizedBox(width: 12),
-                    Expanded(
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          Text('Sleep Coach',
-                              style: Theme.of(context).textTheme.titleMedium),
-                          const SizedBox(height: 4),
-                          Text(
-                            'Bed ${_bedtime.format(context)}  ·  Wake ${TimeOfDay.fromDateTime(_plannedAlarm().toLocal()).format(context)}',
-                            style: Theme.of(context).textTheme.bodySmall,
-                          ),
-                        ],
-                      ),
-                    ),
-                    const Icon(Icons.chevron_right, color: Color(0xff778195)),
-                  ],
-                ),
-                onTap: () => setState(() => _tab = 3),
-              ),
+              const SizedBox(height: 14),
               GlassCard(
                 padding: const EdgeInsets.all(14),
                 child: Row(
@@ -1229,6 +1202,123 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
           );
         },
       );
+
+  List<RecoveryFactor> _todayRecoveryFactors(_DashboardData data) {
+    final hrvDelta = data.hrvDeltaMs;
+    final rhrDelta = data.restingHrDeltaBpm;
+    final respDelta = data.respiratoryRateDelta;
+    final tempDelta = data.temperatureDeltaC;
+    final sleepPerformance =
+        data.sleepHours == null ? null : data.sleepHours! / 7.5 * 100;
+    return [
+      RecoveryFactor(
+        label: 'HRV · RMSSD',
+        value: data.hrvMs,
+        unit: 'ms',
+        progress: data.hrvMs == null ? null : data.hrvMs! / 100,
+        baselineDelta: hrvDelta == null
+            ? null
+            : '${hrvDelta >= 0 ? '+' : ''}${hrvDelta.round()} ms',
+        status: hrvDelta == null
+            ? 'Personal baseline pending'
+            : hrvDelta >= 0
+                ? 'Above personal baseline'
+                : 'Below personal baseline',
+        color: AppTheme.cyan,
+      ),
+      RecoveryFactor(
+        label: 'Resting heart rate',
+        value: data.restingHr,
+        unit: 'bpm',
+        progress: data.restingHr == null
+            ? null
+            : (1 - ((data.restingHr! - 40) / 80).clamp(0, 1)).toDouble(),
+        baselineDelta: rhrDelta == null
+            ? null
+            : '${rhrDelta >= 0 ? '+' : ''}${rhrDelta.round()} bpm',
+        status: rhrDelta == null
+            ? 'Baseline comparison unavailable'
+            : rhrDelta <= 0
+                ? 'At or below baseline'
+                : 'Above personal baseline',
+        color: AppTheme.emerald,
+      ),
+      RecoveryFactor(
+        label: 'Respiratory rate',
+        value: data.respiratoryRate,
+        unit: '/min',
+        progress:
+            data.respiratoryRate == null ? null : data.respiratoryRate! / 30,
+        baselineDelta: respDelta == null
+            ? null
+            : '${respDelta >= 0 ? '+' : ''}${respDelta.toStringAsFixed(1)}',
+        status: respDelta == null
+            ? 'Baseline comparison unavailable'
+            : respDelta <= 0
+                ? 'At or below baseline'
+                : 'Above personal baseline',
+        color: AppTheme.violet,
+      ),
+      RecoveryFactor(
+        label: 'Skin temperature',
+        value: tempDelta,
+        unit: '°C Δ',
+        progress: tempDelta == null
+            ? null
+            : ((0.5 - tempDelta.abs()) / 0.5).clamp(0, 1).toDouble(),
+        baselineDelta: tempDelta == null
+            ? null
+            : '${tempDelta >= 0 ? '+' : ''}${tempDelta.toStringAsFixed(2)}°',
+        status: tempDelta == null
+            ? 'Baseline comparison unavailable'
+            : tempDelta.abs() < 0.3
+                ? 'Near personal baseline'
+                : 'Shift from personal baseline',
+        color: AppTheme.amber,
+      ),
+      RecoveryFactor(
+        label: 'Sleep performance',
+        value: sleepPerformance,
+        unit: '%',
+        progress: sleepPerformance == null
+            ? null
+            : sleepPerformance.clamp(0, 100) / 100,
+        status: sleepPerformance == null
+            ? 'No sleep-stage data'
+            : sleepPerformance >= 100
+                ? 'Sleep need met'
+                : 'Compared with 7.5 h base need',
+        color: AppTheme.violet,
+      ),
+    ];
+  }
+
+  List<double> _todayZoneMinutes(_DashboardData data) {
+    final todayStart = DateTime.now();
+    final midnight = DateTime(todayStart.year, todayStart.month, todayStart.day)
+        .toUtc()
+        .millisecondsSinceEpoch;
+    final samples = <(int, int)>[
+      for (final row in data.sensorRows)
+        if (row['hardware_timestamp_ms'] is int &&
+            row['heart_rate_bpm'] is int &&
+            (row['hardware_timestamp_ms'] as int) >= midnight)
+          (row['hardware_timestamp_ms'] as int, row['heart_rate_bpm'] as int),
+      for (final row in data.liveRows)
+        if (row['sample_timestamp_ms'] is int &&
+            row['heart_rate_bpm'] is int &&
+            (row['sample_timestamp_ms'] as int) >= midnight)
+          (row['sample_timestamp_ms'] as int, row['heart_rate_bpm'] as int),
+    ]..sort((a, b) => a.$1.compareTo(b.$1));
+    final minutes = List<double>.filled(5, 0);
+    for (var index = 1; index < samples.length; index++) {
+      final elapsedSeconds = (samples[index].$1 - samples[index - 1].$1) / 1000;
+      if (elapsedSeconds <= 0 || elapsedSeconds > 30) continue;
+      final zone = _hrZone(samples[index - 1].$2);
+      minutes[zone - 1] += elapsedSeconds / 60;
+    }
+    return minutes;
+  }
 
   Widget _badgeChip(String label, Color color) => Chip(
         avatar: Icon(Icons.stars, size: 15, color: color),
@@ -1450,15 +1540,15 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
             : currentRespiration - _medianValue(baselineRespiration);
     final baselineHrvValue =
         hrvBaseline.length < 2 ? null : _medianValue(hrvBaseline);
+    final hrvDeltaMs =
+        hrv == null || baselineHrvValue == null ? null : hrv - baselineHrvValue;
     final restingHrHistory = _healthValues(HealthDataType.RESTING_HEART_RATE)
         .map((value) => value.$2)
         .toList();
+    final restingHrDelta =
+        _restingHrDelta(sensorRows, liveRows, restingHrHistory);
     final illnessRadar = _engine.assessMultiMetricIllness(
-      restingHrDeltaBpm: _restingHrDelta(
-        sensorRows,
-        liveRows,
-        restingHrHistory,
-      ),
+      restingHrDeltaBpm: restingHrDelta,
       temperatureDeviationC: temperatureDeviation,
       hrvToBaselineRatio:
           hrv == null || baselineHrvValue == null || baselineHrvValue <= 0
@@ -1504,6 +1594,11 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
           if (row['vo2_max'] is num) (row['vo2_max'] as num).toDouble(),
       ],
       sleepHours: sleepHours,
+      hrvDeltaMs: hrvDeltaMs,
+      restingHrDeltaBpm: restingHrDelta,
+      respiratoryRate: currentRespiration,
+      respiratoryRateDelta: respirationDelta,
+      temperatureDeltaC: temperatureDeviation,
     );
     unawaited(_publishWidgetScores(data));
     return data;
@@ -1995,10 +2090,78 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
         .toUtc()
         .subtract(const Duration(hours: 24))
         .millisecondsSinceEpoch;
-    final rows = data.sleepRows.reversed.where((row) {
+    final rows = data.sleepRows.where((row) {
       final at = row['hardware_timestamp_ms'] as int?;
-      return at != null && at >= cutoffMs;
-    }).toList();
+      return at != null &&
+          at >= cutoffMs &&
+          (row['duration_seconds'] as int? ?? 0) > 0;
+    }).toList()
+      ..sort((a, b) => (a['hardware_timestamp_ms'] as int)
+          .compareTo(b['hardware_timestamp_ms'] as int));
+    final metricRows = <(int, Map<String, Object?>)>[
+      for (final row in data.sensorRows)
+        if (row['hardware_timestamp_ms'] is int)
+          (row['hardware_timestamp_ms'] as int, row),
+      for (final row in data.liveRows)
+        if (row['sample_timestamp_ms'] is int)
+          (row['sample_timestamp_ms'] as int, row),
+    ]..sort((a, b) => a.$1.compareTo(b.$1));
+    final temperatureBaselineValues = [
+      for (final row in data.sensorRows)
+        if ((row['hardware_timestamp_ms'] as int? ?? cutoffMs) < cutoffMs &&
+            row['skin_temperature_c'] is num)
+          (row['skin_temperature_c'] as num).toDouble(),
+    ];
+    final baselineTemperature = temperatureBaselineValues.length < 3
+        ? null
+        : _medianValue(temperatureBaselineValues);
+    final epochs = <SleepTelemetryEpoch>[];
+    var metricIndex = 0;
+    for (final row in rows) {
+      final startMs = row['hardware_timestamp_ms'] as int;
+      final duration = row['duration_seconds'] as int;
+      final stage = row['stage'] as String? ?? 'Light';
+      for (var offset = 0;
+          offset < duration && epochs.length < 1800;
+          offset += 30) {
+        final atMs = startMs + offset * 1000;
+        final targetMs = atMs + 15000;
+        while (metricIndex + 1 < metricRows.length &&
+            metricRows[metricIndex].$1 < targetMs - 60000) {
+          metricIndex++;
+        }
+        Map<String, Object?>? nearest;
+        var nearestDelta = 60001;
+        for (final candidateIndex in [
+          metricIndex,
+          if (metricIndex + 1 < metricRows.length) metricIndex + 1,
+        ]) {
+          final candidate = metricRows[candidateIndex];
+          final delta = (candidate.$1 - targetMs).abs();
+          if (delta < nearestDelta) {
+            nearestDelta = delta;
+            nearest = candidate.$2;
+          }
+        }
+        final rr = nearest == null ? const <int>[] : _rrFromRow(nearest);
+        final hrv = rr.length < 2 ? null : _engine.hrvFromRr(rr).rmssdMs;
+        final temperature = nearest?['skin_temperature_c'] as num?;
+        epochs.add(
+          SleepTelemetryEpoch(
+            at: DateTime.fromMillisecondsSinceEpoch(atMs, isUtc: true),
+            stage: stage,
+            heartRate: nearest?['heart_rate_bpm'] is num
+                ? (nearest!['heart_rate_bpm'] as num).toDouble()
+                : null,
+            hrvMs: hrv,
+            skinTemperatureC: temperature == null || baselineTemperature == null
+                ? null
+                : temperature.toDouble() - baselineTemperature,
+          ),
+        );
+      }
+      if (epochs.length >= 1800) break;
+    }
     final sleepWindows = _circadianPlanner.windowsFromEpochs([
       for (final row in data.sleepRows)
         if (row['hardware_timestamp_ms'] is int &&
@@ -2011,138 +2174,72 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
             duration: Duration(seconds: row['duration_seconds'] as int),
           ),
     ]);
-    final totals = <String, int>{};
-    for (final row in rows) {
-      final stage = (row['stage'] as String? ?? 'Unknown').toLowerCase();
-      totals[stage] =
-          (totals[stage] ?? 0) + (row['duration_seconds'] as int? ?? 0);
-    }
-    final maxMinutes = rows.fold<double>(
-      0,
-      (largest, row) {
-        final minutes =
-            ((row['duration_seconds'] as int? ?? 0) / 60).toDouble();
-        return minutes > largest ? minutes : largest;
-      },
+    final plan = _circadianPlanner.plan(
+      now: DateTime.now().toUtc(),
+      recentSleep: sleepWindows,
+      destinationUtcOffsetMinutes: DateTime.now().timeZoneOffset.inMinutes,
     );
-    return ListView(
-      padding: const EdgeInsets.fromLTRB(16, 8, 16, 24),
-      children: [
-        GlassCard(
-          padding: const EdgeInsets.all(16),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Text('Sleep hypnogram',
-                  style: Theme.of(context).textTheme.titleLarge),
-              const SizedBox(height: 4),
-              const Text('Touch a bar to inspect recorded sleep epochs.'),
-              const SizedBox(height: 16),
-              SizedBox(
-                height: 190,
-                child: rows.isEmpty
-                    ? const Center(
-                        child: Text('No recorded sleep stages yet'),
-                      )
-                    : BarChart(
-                        BarChartData(
-                          maxY: maxMinutes <= 0 ? 1 : maxMinutes * 1.15,
-                          gridData: const FlGridData(
-                            show: true,
-                            drawVerticalLine: false,
-                          ),
-                          borderData: FlBorderData(show: false),
-                          titlesData: const FlTitlesData(
-                            topTitles: AxisTitles(
-                              sideTitles: SideTitles(showTitles: false),
-                            ),
-                            rightTitles: AxisTitles(
-                              sideTitles: SideTitles(showTitles: false),
-                            ),
-                            bottomTitles: AxisTitles(
-                              sideTitles: SideTitles(showTitles: false),
-                            ),
-                          ),
-                          barTouchData: BarTouchData(
-                            enabled: true,
-                            touchTooltipData: BarTouchTooltipData(
-                              getTooltipItem:
-                                  (group, groupIndex, rod, rodIndex) {
-                                final row = rows[groupIndex];
-                                return BarTooltipItem(
-                                  '${row['stage']} · ${rod.toY.round()} min',
-                                  const TextStyle(color: Colors.white),
-                                );
-                              },
-                            ),
-                          ),
-                          barGroups: [
-                            for (var index = 0; index < rows.length; index++)
-                              BarChartGroupData(
-                                x: index,
-                                barRods: [
-                                  BarChartRodData(
-                                    toY: ((rows[index]['duration_seconds']
-                                                as int? ??
-                                            0) /
-                                        60),
-                                    color: _sleepStageColor(
-                                      rows[index]['stage'] as String?,
-                                    ),
-                                    width: 14,
-                                    borderRadius: BorderRadius.circular(5),
-                                  ),
-                                ],
-                              ),
-                          ],
-                        ),
-                      ),
-              ),
-            ],
-          ),
-        ),
-        const SizedBox(height: 12),
-        GlassCard(
-          padding: const EdgeInsets.all(16),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Text('Stage breakdown',
-                  style: Theme.of(context).textTheme.titleMedium),
-              const SizedBox(height: 8),
-              if (totals.isEmpty)
-                const Text('Stage totals appear after sleep data is imported.')
-              else
-                for (final entry in totals.entries)
-                  ListTile(
-                    contentPadding: EdgeInsets.zero,
-                    leading: Icon(
-                      Icons.circle,
-                      size: 12,
-                      color: _sleepStageColor(entry.key),
-                    ),
-                    title: Text(entry.key),
-                    trailing: Text(
-                      '${(entry.value / 3600).toStringAsFixed(1)} h',
-                    ),
-                  ),
-            ],
-          ),
-        ),
-        _notice(
-          'Sleep stages are shown only when supplied by local records or Health data; this chart does not infer stages.',
-        ),
-        CircadianPlannerPanel(sleepWindows: sleepWindows),
-      ],
+    final stageByDay = <String, Map<String, int>>{};
+    for (final row in data.sleepRows) {
+      final at = row['hardware_timestamp_ms'] as int?;
+      if (at == null || at >= cutoffMs) continue;
+      final day = DateTime.fromMillisecondsSinceEpoch(at, isUtc: true)
+          .toLocal()
+          .toIso8601String()
+          .substring(0, 10);
+      final stage = _sleepStageKey(row['stage'] as String? ?? 'Light');
+      final values = stageByDay.putIfAbsent(day, () => {});
+      values[stage] =
+          (values[stage] ?? 0) + (row['duration_seconds'] as int? ?? 0);
+    }
+    final baselineDays = stageByDay.keys.toList()..sort();
+    final selectedBaselineDays = baselineDays.length > 7
+        ? baselineDays.sublist(baselineDays.length - 7)
+        : baselineDays;
+    final baselineStageMinutes = <String, double>{};
+    for (final stage in ['Awake', 'REM', 'Light', 'Deep']) {
+      final minutes = [
+        for (final day in selectedBaselineDays)
+          (stageByDay[day]?[stage] ?? 0) / 60,
+      ];
+      if (minutes.isNotEmpty) {
+        baselineStageMinutes[stage] =
+            minutes.reduce((a, b) => a + b) / minutes.length;
+      }
+    }
+    int? onsetLatency;
+    if (rows.isNotEmpty) {
+      final firstStart = DateTime.fromMillisecondsSinceEpoch(
+        rows.first['hardware_timestamp_ms'] as int,
+        isUtc: true,
+      ).toLocal();
+      var planned = DateTime(firstStart.year, firstStart.month, firstStart.day,
+          _bedtime.hour, _bedtime.minute);
+      if (planned.isAfter(firstStart)) {
+        planned = planned.subtract(const Duration(days: 1));
+      }
+      final minutes = firstStart.difference(planned).inMinutes;
+      if (minutes >= 0 && minutes <= 240) onsetLatency = minutes;
+    }
+    return SleepDetailScreen(
+      epochs: epochs,
+      baselineStageMinutes: baselineStageMinutes,
+      sleepDebtMinutes: _healthSleepDebtMinutes(),
+      socialJetLagMinutes: plan.socialJetLagMinutes,
+      onsetLatencyMinutes: onsetLatency,
+      restingHeartRate: data.restingHr,
+      footer: CircadianPlannerPanel(sleepWindows: sleepWindows),
     );
   }
 
-  Color _sleepStageColor(String? stage) {
-    final normalized = (stage ?? '').toLowerCase();
-    if (normalized.contains('deep')) return AppTheme.violet;
-    if (normalized.contains('rem')) return AppTheme.cyan;
-    if (normalized.contains('awake')) return AppTheme.amber;
-    return AppTheme.emerald;
+  String _sleepStageKey(String stage) {
+    final value = stage.toLowerCase();
+    if (value.contains('awake') || value.contains('wake')) return 'Awake';
+    if (value.contains('rem')) return 'REM';
+    if (value.contains('deep') || value.contains('slow') || value == 'sws') {
+      return 'Deep';
+    }
+    return 'Light';
   }
 
   Widget _habitHeatmap(AppDatabase db) =>
@@ -3332,7 +3429,10 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
               ? null
               : () => _run(() async {
                     if (mounted) {
-                      setState(() => _lastFd4bResponse = null);
+                      setState(() {
+                        _lastFd4bResponse = null;
+                        _hapticCommandStatus = 'Awaiting strap ACK…';
+                      });
                     }
                     await _ble!.testHaptic();
                     if (mounted) {
@@ -3343,7 +3443,7 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
         ),
         const SizedBox(height: 4),
         Text(
-          'Command status: ${_ble == null ? 'Connect a strap to test' : _status ?? 'Ready'}',
+          'Command status: ${_ble == null ? 'Connect a strap to test' : _hapticCommandStatus ?? _status ?? 'Ready'}',
           style: Theme.of(context).textTheme.bodySmall,
         ),
         const SizedBox(height: 8),
@@ -3943,6 +4043,11 @@ class _DashboardData {
     required this.illnessRadar,
     required this.vo2MaxSamples,
     required this.sleepHours,
+    required this.hrvDeltaMs,
+    required this.restingHrDeltaBpm,
+    required this.respiratoryRate,
+    required this.respiratoryRateDelta,
+    required this.temperatureDeltaC,
   });
 
   final List<Map<String, Object?>> sensorRows;
@@ -3958,6 +4063,11 @@ class _DashboardData {
   final IllnessRadarAssessment illnessRadar;
   final List<double> vo2MaxSamples;
   final double? sleepHours;
+  final double? hrvDeltaMs;
+  final double? restingHrDeltaBpm;
+  final double? respiratoryRate;
+  final double? respiratoryRateDelta;
+  final double? temperatureDeltaC;
 }
 
 class _DailyCycleAccumulator {

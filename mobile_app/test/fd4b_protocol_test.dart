@@ -44,6 +44,8 @@ void main() {
       final runAlarm = Fd4bFrame.parse(buildRunAlarm());
       final disable = Fd4bFrame.parse(buildDisableAlarm());
       final haptic = Fd4bFrame.parse(buildRunHapticPattern());
+      final hapticFallback =
+          Fd4bFrame.parse(buildRunHapticsPatternFallbackCommand(patternId: 3));
 
       expect(clock.checksumsValid, isTrue);
       expect(clock.opcode, 0x0a);
@@ -54,19 +56,26 @@ void main() {
       expect(setAlarm.checksumsValid, isTrue);
       expect(setAlarm.opcode, 0x42);
       expect(
-        ByteData.sublistView(setAlarm.payload).getUint32(0, Endian.little),
+        setAlarm.payload[0],
+        alarmSlotIndex,
+      );
+      expect(
+        ByteData.sublistView(setAlarm.payload, 1, 5)
+            .getUint32(0, Endian.little),
         alarmAt.millisecondsSinceEpoch ~/ 1000,
       );
-      expect(setAlarm.payload.last, 0); // 4-byte command alignment padding.
+      expect(setAlarm.payload[5], 0); // Alarm flags.
+      expect(setAlarm.payload.length, 9); // Aligned command body + padding.
       expect(getAlarm.opcode, 0x43);
       expect(runAlarm.opcode, 0x44);
       expect(disable.checksumsValid, isTrue);
       expect(disable.opcode, 0x45);
+      expect(disable.payload.first, alarmSlotIndex);
       expect(haptic.checksumsValid, isTrue);
-      expect(haptic.opcode, 0x4f);
+      expect(haptic.opcode, 0x13);
       expect(haptic.payload.take(4), [1, 0, 0, 0]);
-      final fallback = Fd4bFrame.parse(buildRunHapticPattern(patternId: 3));
-      expect(fallback.payload.take(4), [3, 0, 0, 0]);
+      expect(hapticFallback.opcode, 0x4f);
+      expect(hapticFallback.payload.take(4), [3, 0, 0, 0]);
     });
 
     test('rejects invalid boundaries and trailing bytes', () {

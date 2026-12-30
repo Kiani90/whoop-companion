@@ -250,11 +250,12 @@ class WhoopBleService {
           response.sequence == _hapticFallbackSequence) {
         _hapticFallbackSequence = null;
         if (!response.acknowledged) {
-          unawaited(_send(buildRunHapticPattern(patternId: 3)).catchError(
-            (Object error, StackTrace stack) {
+          unawaited(
+            _send(buildRunHapticsPatternFallbackCommand(patternId: 3))
+                .catchError((Object error, StackTrace stack) {
               debugPrint('Fallback wrist haptic pattern failed: $error');
-            },
-          ));
+            }),
+          );
         }
       }
       if (response.opcode == commandGetHelloHarvard) {
@@ -371,13 +372,15 @@ class WhoopBleService {
 
   Future<void> runAlarm() => _send(buildRunAlarm());
 
-  Future<void> testHaptic() async {
-    final frame = buildRunHapticPattern();
+  Future<void> testHaptic() => _sendHapticPattern();
+
+  Future<void> sendHapticPulse() => _sendHapticPattern();
+
+  Future<void> _sendHapticPattern() async {
+    final frame = buildRunHapticsPatternCommand();
     _hapticFallbackSequence = Fd4bFrame.parse(frame).sequence;
     await _send(frame);
   }
-
-  Future<void> sendHapticPulse() => _send(buildRunHapticPattern());
 
   Future<void> _send(Uint8List frame) async {
     final characteristic = _commandCharacteristic;
