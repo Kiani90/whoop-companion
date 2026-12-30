@@ -13,11 +13,18 @@ const _fd4bDiagnosticUuid = 'fd4b0007-cce1-4033-93ce-002d5875f58a';
 const strapAlarmTapWindow = Duration(minutes: 10);
 
 bool isAlarmTapWithinRingWindow({
-  required DateTime ringStartedAt,
+  required bool alarmArmed,
+  DateTime? ringStartedAt,
+  DateTime? scheduledAt,
   required DateTime tappedAt,
 }) {
-  final elapsed = tappedAt.toUtc().difference(ringStartedAt.toUtc());
-  return !elapsed.isNegative && elapsed <= strapAlarmTapWindow;
+  if (!alarmArmed) return false;
+  for (final reference in [ringStartedAt, scheduledAt]) {
+    if (reference == null) continue;
+    final elapsed = tappedAt.toUtc().difference(reference.toUtc());
+    if (!elapsed.isNegative && elapsed <= strapAlarmTapWindow) return true;
+  }
+  return false;
 }
 
 class HeartRateSample {
@@ -164,9 +171,9 @@ class WhoopBleService {
     _reconnecting = true;
     var attempt = 0;
     try {
-      await _cancelCharacteristicSubscriptions();
-      _reassemblers.clear();
       while (!_disposed && _device == device) {
+        await _cancelCharacteristicSubscriptions();
+        _reassemblers.clear();
         try {
           await device.connect(
             timeout: const Duration(seconds: 15),
@@ -384,10 +391,10 @@ class WhoopBleService {
             sourceUuid == _fd4bDiagnosticUuid)) {
       final occurredAt = DateTime.now().toUtc();
       final ringStartedAt = _alarmRingingAt;
-      if (!_alarmArmed ||
-          ringStartedAt == null ||
-          !isAlarmTapWithinRingWindow(
+      if (!isAlarmTapWithinRingWindow(
+            alarmArmed: _alarmArmed,
             ringStartedAt: ringStartedAt,
+            scheduledAt: _scheduledAlarmAt,
             tappedAt: occurredAt,
           )) {
         return;

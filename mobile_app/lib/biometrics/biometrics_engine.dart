@@ -60,6 +60,17 @@ class DailyRecoverySample {
   final double? restingHrBpm;
 }
 
+List<DateTime> recoveryHistoryDays(DateTime today, {int previousDays = 14}) {
+  if (previousDays < 0) {
+    throw ArgumentError.value(previousDays, 'previousDays');
+  }
+  final day = DateTime(today.year, today.month, today.day);
+  return [
+    for (var daysAgo = 0; daysAgo <= previousDays; daysAgo++)
+      DateTime(day.year, day.month, day.day - daysAgo),
+  ];
+}
+
 class BiometricsEngine {
   static const disclaimer =
       'Experimental wellness estimates; not clinically validated and not a diagnosis.';
@@ -392,6 +403,7 @@ class BiometricsEngine {
         bestFrequency = frequency;
       }
     }
+
     return bestFrequency * 60;
   }
 
@@ -418,5 +430,55 @@ class BiometricsEngine {
       second[i] = result[i] - upper[i] * second[i + 1];
     }
     return second;
+  }
+}
+
+class WorkoutTrimpAccumulator {
+  WorkoutTrimpAccumulator(
+    this._engine, {
+    this.maximumGap = const Duration(seconds: 30),
+  });
+
+  final BiometricsEngine _engine;
+  final Duration maximumGap;
+  double totalTrimp = 0;
+  DateTime? _previousAt;
+  double? _previousHeartRate;
+
+  double addSample({
+    required DateTime at,
+    required double heartRate,
+    required double maxHeartRate,
+    required double restingHeartRate,
+  }) {
+    if (!heartRate.isFinite || heartRate <= 0) return totalTrimp;
+
+    final previousAt = _previousAt;
+    final previousHeartRate = _previousHeartRate;
+    if (previousAt != null && previousHeartRate != null) {
+      final elapsed = at.difference(previousAt);
+      if (!elapsed.isNegative &&
+          elapsed > Duration.zero &&
+          elapsed <= maximumGap) {
+        totalTrimp += _engine.edwardsTrimp(
+          [previousHeartRate],
+          maxHeartRate,
+          restingHeartRate: restingHeartRate,
+          sampleDurationsMinutes: [
+            elapsed.inMicroseconds / Duration.microsecondsPerMinute,
+          ],
+        );
+      }
+    }
+
+    _previousAt = at;
+    _previousHeartRate = heartRate;
+    return totalTrimp;
+  }
+
+  void reset() {
+    totalTrimp = 0;
+    _previousAt = null;
+    _previousHeartRate = null;
   }
 }

@@ -112,6 +112,8 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
   ];
 
   final _engine = BiometricsEngine();
+  late final WorkoutTrimpAccumulator _workoutTrimp =
+      WorkoutTrimpAccumulator(_engine);
   final _circadianPlanner = const CircadianPlanner();
   final _liveWorkoutCoach = const LiveWorkoutCoach();
   final _clinicalAnalytics = const ClinicalAnalytics();
@@ -161,7 +163,6 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
   double _latestRestingHeartRate = 55;
   final List<Position> _routePositions = [];
   final List<double> _liveHeartRateHistory = [];
-  final List<int> _liveHeartRateTimestamps = [];
   Position? _lastPosition;
   double _distanceMeters = 0;
   double? _paceSecondsPerKm;
@@ -420,21 +421,17 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
         setState(() {
           _latestHr = sample;
           if (_liveWorkoutStarted) {
+            final totalTrimp = _workoutTrimp.addSample(
+              at: sample.at,
+              heartRate: sample.bpm.toDouble(),
+              maxHeartRate: 190,
+              restingHeartRate: _latestRestingHeartRate,
+            );
             _liveHeartRateHistory.add(sample.bpm.toDouble());
-            _liveHeartRateTimestamps.add(sample.at.millisecondsSinceEpoch);
             if (_liveHeartRateHistory.length > 300) {
               _liveHeartRateHistory.removeAt(0);
-              _liveHeartRateTimestamps.removeAt(0);
             }
-            _latestStrain = _engine.strainIndex(
-              _engine.edwardsTrimp(
-                _liveHeartRateHistory,
-                190,
-                restingHeartRate: _latestRestingHeartRate,
-                sampleDurationsMinutes:
-                    sampleDurationsMinutes(_liveHeartRateTimestamps),
-              ),
-            );
+            _latestStrain = _engine.strainIndex(totalTrimp);
           }
         });
         if (_liveWorkoutStarted) _announceHeartRateZone(sample.bpm);
@@ -1448,7 +1445,7 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
     ];
     final now = DateTime.now();
     final todayDate = DateTime(now.year, now.month, now.day);
-    final recoveryHistory = _dailyRecoveryHistory(sensorRows, liveRows);
+    final recoveryHistory = await _dailyRecoveryHistory(db, todayDate);
     DailyRecoverySample? todayRecovery;
     for (final sample in recoveryHistory) {
       final date = sample.date.toLocal();
@@ -1641,7 +1638,8 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
     final sleepHours =
         resolvedSleepSeconds == 0 ? null : resolvedSleepSeconds / 3600;
     _latestRecoveryScore = recovery;
-    _latestStrain = strain;
+    _latestStrain =
+        _liveWorkoutStarted ? _engine.strainIndex(_workoutTrimp.totalTrimp) : strain;
     final data = _DashboardData(
       sensorRows: sensorRows,
       liveRows: liveRows,
@@ -1675,66 +1673,71 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
     return data;
   }
 
-  List<DailyRecoverySample> _dailyRecoveryHistory(
-    List<Map<String, Object?>> sensorRows,
-    List<Map<String, Object?>> liveRows,
-  ) {
-    final daily = <DateTime, _RecoveryDayAccumulator>{};
-    _RecoveryDayAccumulator dayFor(DateTime timestamp) {
-      final local = timestamp.toLocal();
-      final date = DateTime(local.year, local.month, local.day);
-      return daily.putIfAbsent(date, _RecoveryDayAccumulator.new);
-    }
+  Future<List<DailyRecoverySample>> _dailyRecoveryHistory(
+    AppDatabase db,
+    DateTime today,
+  ) async {
+    return Future.wait([
+      for (final date in recoveryHistoryDays(today))
+        () async {
+          final start = DateTime(date.year, date.month, date.day);
+          final end = DateTime(date.year, date.month, date.day + 1);
+          final rows = await Future.wait([
+            db.sensorSamplesBetween(start, end),
+            db.realtimeSamplesBetween(start, end),
+          ]);
+          final daily = _RecoveryDayAccumulator();
 
-    void addRow(Map<String, Object?> row, int timestamp) {
-      final day = dayFor(DateTime.fromMillisecondsSinceEpoch(
-        timestamp,
-        isUtc: true,
-      ));
-      final bpm = row['heart_rate_bpm'];
-      if (bpm is num && bpm > 0) day.heartRates.add(bpm.toDouble());
-      final rr = _rrFromRow(row);
-      if (rr.length >= 2) {
-        final summary = _engine.hrvFromRr(rr);
-        if (summary.acceptedIntervals >= 2) day.hrvValues.add(summary.rmssdMs);
-      }
-    }
+          void addRow(Map<String, Object?> row) {
+            final bpm = row['heart_rate_bpm'];
+            if (bpm is num && bpm > 0) daily.heartRates.add(bpm.toDouble());
+            final rr = _rrFromRow(row);
+            if (rr.length >= 2) {
+              final summary = _engine.hrvFromRr(rr);
+              if (summary.acceptedIntervals >= 2) {
+                daily.hrvValues.add(summary.rmssdMs);
+              }
+            }
+          }
 
-    for (final row in sensorRows) {
-      final timestamp = row['hardware_timestamp_ms'];
-      if (timestamp is int) addRow(row, timestamp);
-    }
-    for (final row in liveRows) {
-      final timestamp = row['sample_timestamp_ms'];
-      if (timestamp is int) addRow(row, timestamp);
-    }
-    for (final point in _healthPoints) {
-      if (point.value is! NumericHealthValue) continue;
-      final value = (point.value as NumericHealthValue).numericValue.toDouble();
-      if (!value.isFinite || value <= 0) continue;
-      final day = dayFor(point.dateTo);
-      if (point.type == HealthDataType.HEART_RATE_VARIABILITY_RMSSD) {
-        day.hrvValues.add(value);
-      } else if (point.type == HealthDataType.RESTING_HEART_RATE) {
-        day.healthRestingRates.add(value);
-      }
-    }
-    final sortedDates = daily.keys.toList()..sort();
-    return [
-      for (final date in sortedDates)
-        DailyRecoverySample(
-          date: date,
-          hrvMs: daily[date]!.hrvValues.isEmpty
-              ? null
-              : _medianValue(daily[date]!.hrvValues),
-          restingHrBpm: daily[date]!.healthRestingRates.isNotEmpty
-              ? _medianValue(daily[date]!.healthRestingRates)
-              : daily[date]!.heartRates.isEmpty
-                  ? null
-                  : daily[date]!.heartRates.reduce(
-                      (first, second) => first < second ? first : second),
-        ),
-    ];
+          for (final row in rows[0]) {
+            addRow(row);
+          }
+          for (final row in rows[1]) {
+            addRow(row);
+          }
+          for (final point in _healthPoints) {
+            final pointDate = point.dateTo.toLocal();
+            if (pointDate.year != date.year ||
+                pointDate.month != date.month ||
+                pointDate.day != date.day ||
+                point.value is! NumericHealthValue) {
+              continue;
+            }
+            final value =
+                (point.value as NumericHealthValue).numericValue.toDouble();
+            if (!value.isFinite || value <= 0) continue;
+            if (point.type == HealthDataType.HEART_RATE_VARIABILITY_RMSSD) {
+              daily.hrvValues.add(value);
+            } else if (point.type == HealthDataType.RESTING_HEART_RATE) {
+              daily.healthRestingRates.add(value);
+            }
+          }
+
+          return DailyRecoverySample(
+            date: date,
+            hrvMs: daily.hrvValues.isEmpty
+                ? null
+                : _medianValue(daily.hrvValues),
+            restingHrBpm: daily.healthRestingRates.isNotEmpty
+                ? _medianValue(daily.healthRestingRates)
+                : daily.heartRates.isEmpty
+                    ? null
+                    : daily.heartRates.reduce(
+                        (first, second) => first < second ? first : second),
+          );
+        }(),
+    ]);
   }
 
   Widget _healthTab(AppDatabase db) => Column(
@@ -2991,7 +2994,8 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
       _lastPosition = null;
       _routePositions.clear();
       _liveHeartRateHistory.clear();
-      _liveHeartRateTimestamps.clear();
+      _workoutTrimp.reset();
+      _latestStrain = 0;
     });
     await Future.wait([_prepareVoiceCues(), _startGpsTracking()]);
     final latest = _latestHr;

@@ -24,6 +24,7 @@ void main() {
 
     expect(
       isAlarmTapWithinRingWindow(
+        alarmArmed: true,
         ringStartedAt: ringStartedAt,
         tappedAt: ringStartedAt.subtract(const Duration(seconds: 1)),
       ),
@@ -31,6 +32,7 @@ void main() {
     );
     expect(
       isAlarmTapWithinRingWindow(
+        alarmArmed: true,
         ringStartedAt: ringStartedAt,
         tappedAt: ringStartedAt.add(const Duration(minutes: 10)),
       ),
@@ -38,8 +40,50 @@ void main() {
     );
     expect(
       isAlarmTapWithinRingWindow(
+        alarmArmed: true,
         ringStartedAt: ringStartedAt,
         tappedAt: ringStartedAt.add(const Duration(minutes: 10, seconds: 1)),
+      ),
+      isFalse,
+    );
+  });
+
+  test('strap alarm taps also use the scheduled time and require an armed alarm',
+      () {
+    final scheduledAt = DateTime.utc(2026, 12, 30, 12);
+    final ringStartedAt = scheduledAt.add(const Duration(minutes: 12));
+
+    expect(
+      isAlarmTapWithinRingWindow(
+        alarmArmed: true,
+        scheduledAt: scheduledAt,
+        tappedAt: scheduledAt.add(const Duration(minutes: 9)),
+      ),
+      isTrue,
+    );
+    expect(
+      isAlarmTapWithinRingWindow(
+        alarmArmed: true,
+        scheduledAt: scheduledAt,
+        tappedAt: scheduledAt.add(const Duration(minutes: 10, seconds: 1)),
+      ),
+      isFalse,
+    );
+    expect(
+      isAlarmTapWithinRingWindow(
+        alarmArmed: true,
+        ringStartedAt: ringStartedAt,
+        scheduledAt: scheduledAt,
+        tappedAt: ringStartedAt.add(const Duration(minutes: 9)),
+      ),
+      isTrue,
+    );
+    expect(
+      isAlarmTapWithinRingWindow(
+        alarmArmed: false,
+        ringStartedAt: ringStartedAt,
+        scheduledAt: scheduledAt,
+        tappedAt: ringStartedAt.add(const Duration(minutes: 1)),
       ),
       isFalse,
     );
