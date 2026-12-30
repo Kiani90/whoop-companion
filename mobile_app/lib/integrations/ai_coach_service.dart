@@ -43,7 +43,10 @@ class CoachSummaryBuilder {
           .substring(0, 10);
       final day = days.putIfAbsent(dayKey, _CoachDay.new);
       final bpm = row['heart_rate_bpm'];
-      if (bpm is num && bpm > 0) day.heartRates.add(bpm.round());
+      if (bpm is num && bpm > 0) {
+        day.heartRates.add(bpm.round());
+        day.heartRateSamples.add((timestamp, bpm.round()));
+      }
       final encodedRr = row['rr_intervals_json'];
       if (encodedRr is String) {
         final decoded = jsonDecode(encodedRr);
@@ -89,10 +92,15 @@ class CoachSummaryBuilder {
       if (day.heartRates.isNotEmpty) {
         dailyRhr[entry.key] =
             day.heartRates.reduce((a, b) => a < b ? a : b).toDouble();
+        final heartRateSamples = day.heartRateSamples
+          ..sort((first, second) => first.$1.compareTo(second.$1));
         dailyStrain[entry.key] = _biometrics.strainIndex(
           _biometrics.edwardsTrimp(
-            day.heartRates.map((rate) => rate.toDouble()).toList(),
+            heartRateSamples.map((sample) => sample.$2.toDouble()).toList(),
             190,
+            sampleDurationsMinutes: sampleDurationsMinutes(
+              heartRateSamples.map((sample) => sample.$1).toList(),
+            ),
           ),
         );
       }
@@ -362,6 +370,7 @@ class AiCoachRequestException implements Exception {
 
 class _CoachDay {
   final heartRates = <int>[];
+  final heartRateSamples = <(int, int)>[];
   final rrIntervals = <int>[];
   final sleepSeconds = <String, int>{};
 }

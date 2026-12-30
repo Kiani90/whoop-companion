@@ -27,6 +27,34 @@ void main() {
     );
   });
 
+  test('Edwards TRIMP weights zone scores by elapsed minutes', () {
+    final score = engine.edwardsTrimp(
+      [120, 120],
+      190,
+      restingHeartRate: 55,
+      sampleDurationsMinutes: [0.25, 1.75],
+    );
+
+    expect(score, closeTo(4, 1e-12));
+    expect(
+      engine.edwardsTrimp(
+        [120, 120],
+        190,
+        restingHeartRate: 55,
+        sampleDurationsMinutes: sampleDurationsMinutes([0, 1000]),
+      ),
+      closeTo(2 / 60, 1e-12),
+    );
+    expect(
+      () => engine.edwardsTrimp(
+        [120],
+        190,
+        sampleDurationsMinutes: [1, 2],
+      ),
+      throwsArgumentError,
+    );
+  });
+
   test('Banister TRIMP also excludes below-threshold samples', () {
     final score = engine.banisterTrimp(
       heartRates: [60, 100, 109],
@@ -43,6 +71,51 @@ void main() {
 
     expect(score, closeTo(thresholdOnly, 1e-12));
     expect(score, greaterThan(0));
+  });
+
+  test('recovery requires three distinct previous days', () {
+    final today = DateTime(2026, 12, 30);
+    final previous = [
+      for (var daysAgo = 3; daysAgo >= 1; daysAgo--)
+        DailyRecoverySample(
+          date: today.subtract(Duration(days: daysAgo)),
+          hrvMs: 48 + daysAgo.toDouble(),
+          restingHrBpm: 59 + daysAgo.toDouble(),
+        ),
+    ];
+
+    expect(
+      engine.recoveryFromDailyHistory(
+        today: today,
+        hrvMs: 60,
+        restingHrBpm: 55,
+        previousDays: previous.take(2).toList(),
+      ),
+      isNull,
+    );
+    expect(
+      engine.recoveryFromDailyHistory(
+        today: today,
+        hrvMs: 60,
+        restingHrBpm: 55,
+        previousDays: [
+          ...previous.take(2),
+          previous[1],
+        ],
+      ),
+      isNull,
+    );
+    expect(
+      engine
+          .recoveryFromDailyHistory(
+            today: today,
+            hrvMs: 60,
+            restingHrBpm: 55,
+            previousDays: previous,
+          )!
+          .score,
+      greaterThan(50),
+    );
   });
 
   test('illness radar requires multiple available metric anomalies', () {

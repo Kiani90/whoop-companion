@@ -33,6 +33,33 @@ class SleepEpoch {
   final int seconds;
 }
 
+List<double> sampleDurationsMinutes(
+  List<int> sampleTimestampsMs, {
+  Duration maximumGap = const Duration(seconds: 30),
+}) {
+  final durations = List<double>.filled(sampleTimestampsMs.length, 0);
+  for (var index = 0; index + 1 < sampleTimestampsMs.length; index++) {
+    final milliseconds =
+        sampleTimestampsMs[index + 1] - sampleTimestampsMs[index];
+    if (milliseconds > 0 && milliseconds <= maximumGap.inMilliseconds) {
+      durations[index] = milliseconds / Duration.millisecondsPerMinute;
+    }
+  }
+  return durations;
+}
+
+class DailyRecoverySample {
+  const DailyRecoverySample({
+    required this.date,
+    required this.hrvMs,
+    required this.restingHrBpm,
+  });
+
+  final DateTime date;
+  final double? hrvMs;
+  final double? restingHrBpm;
+}
+
 class BiometricsEngine {
   static const disclaimer =
       'Experimental wellness estimates; not clinically validated and not a diagnosis.';
@@ -75,6 +102,45 @@ class BiometricsEngine {
         .clamp(0, 100)
         .toInt();
     return RecoveryEstimate(score, hz, rz);
+  }
+
+  RecoveryEstimate? recoveryFromDailyHistory({
+    required DateTime today,
+    required double? hrvMs,
+    required double? restingHrBpm,
+    required List<DailyRecoverySample> previousDays,
+  }) {
+    if (hrvMs == null ||
+        restingHrBpm == null ||
+        !hrvMs.isFinite ||
+        !restingHrBpm.isFinite) {
+      return null;
+    }
+    final todayDate = DateTime(today.year, today.month, today.day);
+    final byDate = <String, DailyRecoverySample>{};
+    for (final sample in previousDays) {
+      final date = sample.date.toLocal();
+      final day = DateTime(date.year, date.month, date.day);
+      if (!day.isBefore(todayDate) ||
+          sample.hrvMs == null ||
+          sample.restingHrBpm == null ||
+          !sample.hrvMs!.isFinite ||
+          !sample.restingHrBpm!.isFinite) {
+        continue;
+      }
+      final key = '${day.year}-${day.month}-${day.day}';
+      byDate[key] = sample;
+    }
+    if (byDate.length < 3) return null;
+    final baseline = byDate.values.toList()
+      ..sort((first, second) => first.date.compareTo(second.date));
+    return recovery(
+      hrv: hrvMs,
+      restingHr: restingHrBpm,
+      hrvBaseline: baseline.map((sample) => sample.hrvMs!).toList(),
+      restingHrBaseline:
+          baseline.map((sample) => sample.restingHrBpm!).toList(),
+    );
   }
 
   double _zScore(double value, List<double> baseline) {
@@ -141,17 +207,35 @@ class BiometricsEngine {
     List<double> heartRates,
     double maxHeartRate, {
     double restingHeartRate = 55,
+    List<double>? sampleDurationsMinutes,
   }) {
     if (maxHeartRate <= restingHeartRate || restingHeartRate < 25) {
       throw ArgumentError('Invalid resting or maximum heart-rate range');
     }
+    if (sampleDurationsMinutes != null &&
+        sampleDurationsMinutes.length != heartRates.length) {
+      throw ArgumentError.value(
+        sampleDurationsMinutes.length,
+        'sampleDurationsMinutes',
+        'Must match the number of heart-rate samples',
+      );
+    }
     final minimumTrainingHeartRate =
         _minimumTrainingHeartRate(restingHeartRate, maxHeartRate);
     var score = 0.0;
-    for (final hr in heartRates) {
+    for (var index = 0; index < heartRates.length; index++) {
+      final durationMinutes = sampleDurationsMinutes?[index] ?? 1.0;
+      if (!durationMinutes.isFinite || durationMinutes < 0) {
+        throw ArgumentError.value(
+          durationMinutes,
+          'sampleDurationsMinutes',
+          'Durations must be finite and non-negative',
+        );
+      }
+      final hr = heartRates[index];
       if (!hr.isFinite || hr < minimumTrainingHeartRate) continue;
       final fraction = hr / maxHeartRate;
-      score += fraction < 0.6
+      final zoneWeight = fraction < 0.6
           ? 1
           : fraction < 0.7
               ? 2
@@ -160,6 +244,7 @@ class BiometricsEngine {
                   : fraction < 0.9
                       ? 4
                       : 5;
+      score += zoneWeight * durationMinutes;
     }
     return score;
   }

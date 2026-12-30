@@ -96,6 +96,16 @@ void main() {
       expect(Fd4bFrame.parse(frames.single).checksumsValid, isTrue);
     });
 
+    test('checks header CRC before trusting the declared frame length', () {
+      final valid = buildFd4bCommand(commandGetHelloHarvard);
+      final badHeader = [...valid]
+        ..[2] = 0x00
+        ..[3] = 0x10;
+      final parser = Fd4bReassembler();
+
+      expect(parser.add([...badHeader, ...valid]), [valid]);
+    });
+
     test('recognizes single- and double-tap gesture event identifiers', () {
       Fd4bFrame gesture(int eventId) => Fd4bFrame(
             raw: Uint8List(0),

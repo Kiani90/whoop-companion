@@ -10,6 +10,15 @@ const _heartRateUuid = '00002a37-0000-1000-8000-00805f9b34fb';
 const _batteryUuid = '00002a19-0000-1000-8000-00805f9b34fb';
 const _firmwareRevisionUuid = '00002a26-0000-1000-8000-00805f9b34fb';
 const _fd4bDiagnosticUuid = 'fd4b0007-cce1-4033-93ce-002d5875f58a';
+const strapAlarmTapWindow = Duration(minutes: 10);
+
+bool isAlarmTapWithinRingWindow({
+  required DateTime ringStartedAt,
+  required DateTime tappedAt,
+}) {
+  final elapsed = tappedAt.toUtc().difference(ringStartedAt.toUtc());
+  return !elapsed.isNegative && elapsed <= strapAlarmTapWindow;
+}
 
 class HeartRateSample {
   const HeartRateSample(this.at, this.bpm, this.rrIntervalsMs);
@@ -57,18 +66,24 @@ class WhoopBleService {
   final _alarmFirings = StreamController<DateTime>.broadcast();
   final _battery = StreamController<int>.broadcast();
   final _commandResponses = StreamController<Fd4bCommandResponse>.broadcast();
+  final _connectionStates = StreamController<bool>.broadcast();
   final _subscriptions = <StreamSubscription<List<int>>>[];
   final _reassemblers = <String, Fd4bReassembler>{};
   final _pendingRecords = <HistoricalRecord>[];
   BluetoothDevice? _device;
   BluetoothCharacteristic? _commandCharacteristic;
+  StreamSubscription<BluetoothConnectionState>? _connectionStateSubscription;
   Timer? _alarmTimer;
+  Timer? _reconnectTimer;
   DateTime? _scheduledAlarmAt;
+  DateTime? _alarmRingingAt;
   String? _firmwareVersion;
   int? _batteryValue;
   int? _hapticFallbackSequence;
   bool _alarmDeadlineReported = false;
   bool _alarmArmed = false;
+  bool _connected = false;
+  bool _reconnecting = false;
   bool _disposed = false;
 
   Stream<HeartRateSample> get heartRates => _heartRates.stream;
@@ -77,6 +92,8 @@ class WhoopBleService {
   Stream<DateTime> get alarmFirings => _alarmFirings.stream;
   Stream<int> get batteryPercent => _battery.stream;
   Stream<Fd4bCommandResponse> get commandResponses => _commandResponses.stream;
+  Stream<bool> get connectionStates => _connectionStates.stream;
+  bool get isConnected => _connected;
   bool get alarmArmed => _alarmArmed;
   DateTime? get scheduledAlarmAt => _scheduledAlarmAt;
   String? get firmwareVersion => _firmwareVersion;
@@ -102,13 +119,86 @@ class WhoopBleService {
     await device.connect(
         timeout: const Duration(seconds: 15), autoConnect: false);
     _device = device;
+    _watchConnection(device);
     try {
       await device.createBond();
     } catch (error) {
       debugPrint('WHOOP bonding was unavailable or declined: $error');
     }
     await _discoverAndSubscribe(device);
+    _setConnected(true);
     return device;
+  }
+
+  void _watchConnection(BluetoothDevice device) {
+    unawaited(_connectionStateSubscription?.cancel());
+    _connectionStateSubscription = device.connectionState.listen(
+      (state) {
+        if (_device != device || _disposed) return;
+        if (state == BluetoothConnectionState.disconnected) {
+          _commandCharacteristic = null;
+          _setConnected(false);
+          _reconnectTimer?.cancel();
+          _reconnectTimer = Timer(
+            const Duration(seconds: 1),
+            () => unawaited(_reconnectDevice(device)),
+          );
+        } else if (state == BluetoothConnectionState.connected) {
+          _setConnected(true);
+        }
+      },
+      onError: (Object error, StackTrace stack) {
+        debugPrint('WHOOP connection-state stream failed: $error');
+      },
+    );
+  }
+
+  void _setConnected(bool connected) {
+    if (_connected == connected) return;
+    _connected = connected;
+    if (!_connectionStates.isClosed) _connectionStates.add(connected);
+  }
+
+  Future<void> _reconnectDevice(BluetoothDevice device) async {
+    if (_reconnecting || _disposed || _device != device) return;
+    _reconnecting = true;
+    var attempt = 0;
+    try {
+      await _cancelCharacteristicSubscriptions();
+      _reassemblers.clear();
+      while (!_disposed && _device == device) {
+        try {
+          await device.connect(
+            timeout: const Duration(seconds: 15),
+            autoConnect: false,
+          );
+          await _discoverAndSubscribe(device);
+          _setConnected(true);
+          debugPrint('WHOOP strap reconnected');
+          return;
+        } catch (error) {
+          debugPrint('WHOOP reconnect attempt failed: $error');
+          try {
+            await device.disconnect();
+          } catch (disconnectError) {
+            debugPrint(
+                'Could not reset the strap connection before retrying: $disconnectError');
+          }
+          attempt++;
+          final seconds = attempt >= 5 ? 30 : 1 << attempt;
+          await Future<void>.delayed(Duration(seconds: seconds));
+        }
+      }
+    } finally {
+      _reconnecting = false;
+    }
+  }
+
+  Future<void> _cancelCharacteristicSubscriptions() async {
+    for (final subscription in _subscriptions) {
+      await subscription.cancel();
+    }
+    _subscriptions.clear();
   }
 
   Future<void> _discoverAndSubscribe(BluetoothDevice device) async {
@@ -291,14 +381,23 @@ class WhoopBleService {
     } else if (frame.packetType == packetEvent &&
         (sourceUuid == fd4bCommandResponseUuid ||
             sourceUuid == fd4bEventUuid ||
-            sourceUuid == _fd4bDiagnosticUuid) &&
-        _alarmArmed) {
+            sourceUuid == _fd4bDiagnosticUuid)) {
+      final occurredAt = DateTime.now().toUtc();
+      final ringStartedAt = _alarmRingingAt;
+      if (!_alarmArmed ||
+          ringStartedAt == null ||
+          !isAlarmTapWithinRingWindow(
+            ringStartedAt: ringStartedAt,
+            tappedAt: occurredAt,
+          )) {
+        return;
+      }
       if (isSingleTapEvent(frame)) {
-        _singleTaps.add(DateTime.now().toUtc());
+        _singleTaps.add(occurredAt);
       } else if (isDoubleTapEvent(frame)) {
         _alarmArmed = false;
         _alarmTimer?.cancel();
-        _doubleTaps.add(DateTime.now().toUtc());
+        _doubleTaps.add(occurredAt);
       }
     }
   }
@@ -316,6 +415,7 @@ class WhoopBleService {
     await _send(buildSetClock(DateTime.now().toUtc()));
     await _send(buildSetAlarmTime(scheduledAt));
     _scheduledAlarmAt = scheduledAt;
+    _alarmRingingAt = null;
     _alarmDeadlineReported = false;
     _alarmArmed = true;
     _scheduleAlarmTimer();
@@ -329,6 +429,7 @@ class WhoopBleService {
     _alarmTimer?.cancel();
     _alarmTimer = null;
     _scheduledAlarmAt = null;
+    _alarmRingingAt = null;
     _alarmDeadlineReported = false;
     _alarmArmed = false;
   }
@@ -352,6 +453,7 @@ class WhoopBleService {
         (now ?? DateTime.now().toUtc()).toUtc().isBefore(scheduledAt)) {
       return;
     }
+    final ringStartedAt = (now ?? DateTime.now().toUtc()).toUtc();
     _alarmDeadlineReported = true;
     _alarmTimer?.cancel();
     unawaited(_send(buildRunAlarm()).catchError(
@@ -359,7 +461,8 @@ class WhoopBleService {
         debugPrint('Could not send scheduled RUN_ALARM command: $error');
       },
     ));
-    _alarmFirings.add((now ?? DateTime.now()).toUtc());
+    _alarmRingingAt = ringStartedAt;
+    _alarmFirings.add(ringStartedAt);
   }
 
   Future<void> triggerAlarmNow({DateTime? at}) async {
@@ -367,7 +470,9 @@ class WhoopBleService {
     await _send(buildRunAlarm());
     _alarmTimer?.cancel();
     _alarmDeadlineReported = true;
-    _alarmFirings.add((at ?? DateTime.now()).toUtc());
+    final ringStartedAt = (at ?? DateTime.now()).toUtc();
+    _alarmRingingAt = ringStartedAt;
+    _alarmFirings.add(ringStartedAt);
   }
 
   Future<void> runAlarm() => _send(buildRunAlarm());
@@ -409,6 +514,10 @@ class WhoopBleService {
   }
 
   Future<void> disconnect() async {
+    _reconnectTimer?.cancel();
+    _reconnectTimer = null;
+    await _connectionStateSubscription?.cancel();
+    _connectionStateSubscription = null;
     for (final subscription in _subscriptions) {
       await subscription.cancel();
     }
@@ -416,6 +525,7 @@ class WhoopBleService {
     final device = _device;
     _device = null;
     _commandCharacteristic = null;
+    _setConnected(false);
     if (device != null) await device.disconnect();
   }
 
@@ -424,6 +534,8 @@ class WhoopBleService {
     _disposed = true;
     _alarmTimer?.cancel();
     _alarmTimer = null;
+    _reconnectTimer?.cancel();
+    _reconnectTimer = null;
     await disconnect();
     await _heartRates.close();
     await _singleTaps.close();
@@ -431,5 +543,6 @@ class WhoopBleService {
     await _alarmFirings.close();
     await _battery.close();
     await _commandResponses.close();
+    await _connectionStates.close();
   }
 }

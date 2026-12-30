@@ -299,8 +299,13 @@ class FD4BReassembler:
                 break
             if start:
                 del self._buffer[:start]
-            if len(self._buffer) < 4:
+            if len(self._buffer) < HEADER_SIZE:
                 break
+
+            header_crc_expected = int.from_bytes(self._buffer[6:8], "little")
+            if crc16_modbus(self._buffer[:6]) != header_crc_expected:
+                del self._buffer[0]
+                continue
 
             declared_length = int.from_bytes(self._buffer[2:4], "little")
             if declared_length < 8 or declared_length > MAX_DECLARED_LENGTH:

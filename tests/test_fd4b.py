@@ -74,6 +74,15 @@ def test_reassembler_handles_fragments_and_concatenated_frames() -> None:
     assert not reassembler.has_pending_data
 
 
+def test_reassembler_checks_header_crc_before_trusting_declared_length() -> None:
+    valid = build_fd4b_command(GET_HELLO_HARVARD, b"\x00")
+    invalid_header = bytearray(valid)
+    invalid_header[2:4] = (4096).to_bytes(2, "little")
+    reassembler = FD4BReassembler()
+
+    assert reassembler.feed(bytes(invalid_header) + valid) == [valid]
+
+
 def test_synthetic_fd4b0007_diagnostic_is_not_a_checksummed_frame() -> None:
     capture_path = Path(__file__).parent / "fixtures" / "raw_capture_synthetic.jsonl"
     records = [
