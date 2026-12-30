@@ -130,7 +130,12 @@ class Fd4bReassembler {
         break;
       }
       if (start > 0) _buffer.removeRange(0, start);
-      if (_buffer.length < 4) break;
+      if (_buffer.length < 8) break;
+      final expectedHeaderCrc = _buffer[6] | (_buffer[7] << 8);
+      if (crc16Modbus(_buffer.sublist(0, 6)) != expectedHeaderCrc) {
+        _buffer.removeAt(0);
+        continue;
+      }
       final length = _buffer[2] | (_buffer[3] << 8);
       if (length < 8 || length > 16384) {
         _buffer.removeAt(0);

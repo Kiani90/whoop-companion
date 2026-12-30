@@ -220,12 +220,25 @@ class _AdvancedPerformancePanelState extends State<AdvancedPerformancePanel> {
           await widget.database.recentRealtimeHeartRates(limit: 500);
       final lowerBound =
           now.subtract(const Duration(minutes: 2)).millisecondsSinceEpoch;
-      final recentRates = [
+      final recentHeartSamples = <(int, double)>[
         for (final row in heartRows)
-          if ((row['sample_timestamp_ms'] as int) >= lowerBound)
-            (row['heart_rate_bpm'] as int).toDouble(),
-      ];
-      final cardioTrimp = _engine.edwardsTrimp(recentRates, 190);
+          if (row['sample_timestamp_ms'] is int &&
+              row['sample_timestamp_ms'] as int >= lowerBound &&
+              row['heart_rate_bpm'] is int)
+            (
+              row['sample_timestamp_ms'] as int,
+              (row['heart_rate_bpm'] as int).toDouble()
+            ),
+      ]..sort((a, b) => a.$1.compareTo(b.$1));
+      final recentRates =
+          recentHeartSamples.map((sample) => sample.$2).toList();
+      final cardioTrimp = _engine.edwardsTrimp(
+        recentRates,
+        190,
+        sampleDurationsMinutes: sampleDurationsMinutes(
+          recentHeartSamples.map((sample) => sample.$1).toList(),
+        ),
+      );
       final priorSets = await widget.database.recentStrengthSets(limit: 10000);
       final sessionStart =
           now.subtract(const Duration(hours: 3)).millisecondsSinceEpoch;

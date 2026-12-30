@@ -18,6 +18,77 @@ Fd4bFrame _response(List<int> payload) => Fd4bFrame(
     );
 
 void main() {
+  test('strap alarm taps are accepted only in the first ten ringing minutes',
+      () {
+    final ringStartedAt = DateTime.utc(2026, 12, 30, 12);
+
+    expect(
+      isAlarmTapWithinRingWindow(
+        alarmArmed: true,
+        ringStartedAt: ringStartedAt,
+        tappedAt: ringStartedAt.subtract(const Duration(seconds: 1)),
+      ),
+      isFalse,
+    );
+    expect(
+      isAlarmTapWithinRingWindow(
+        alarmArmed: true,
+        ringStartedAt: ringStartedAt,
+        tappedAt: ringStartedAt.add(const Duration(minutes: 10)),
+      ),
+      isTrue,
+    );
+    expect(
+      isAlarmTapWithinRingWindow(
+        alarmArmed: true,
+        ringStartedAt: ringStartedAt,
+        tappedAt: ringStartedAt.add(const Duration(minutes: 10, seconds: 1)),
+      ),
+      isFalse,
+    );
+  });
+
+  test('strap alarm taps also use the scheduled time and require an armed alarm',
+      () {
+    final scheduledAt = DateTime.utc(2026, 12, 30, 12);
+    final ringStartedAt = scheduledAt.add(const Duration(minutes: 12));
+
+    expect(
+      isAlarmTapWithinRingWindow(
+        alarmArmed: true,
+        scheduledAt: scheduledAt,
+        tappedAt: scheduledAt.add(const Duration(minutes: 9)),
+      ),
+      isTrue,
+    );
+    expect(
+      isAlarmTapWithinRingWindow(
+        alarmArmed: true,
+        scheduledAt: scheduledAt,
+        tappedAt: scheduledAt.add(const Duration(minutes: 10, seconds: 1)),
+      ),
+      isFalse,
+    );
+    expect(
+      isAlarmTapWithinRingWindow(
+        alarmArmed: true,
+        ringStartedAt: ringStartedAt,
+        scheduledAt: scheduledAt,
+        tappedAt: ringStartedAt.add(const Duration(minutes: 9)),
+      ),
+      isTrue,
+    );
+    expect(
+      isAlarmTapWithinRingWindow(
+        alarmArmed: false,
+        ringStartedAt: ringStartedAt,
+        scheduledAt: scheduledAt,
+        tappedAt: ringStartedAt.add(const Duration(minutes: 1)),
+      ),
+      isFalse,
+    );
+  });
+
   test('FD4B command response status 0x01 is an ACK', () {
     final response = Fd4bCommandResponse.fromFrame(_response([0x01]));
 
