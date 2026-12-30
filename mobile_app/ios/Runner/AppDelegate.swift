@@ -13,8 +13,14 @@ import UIKit
 
   func didInitializeImplicitFlutterEngine(_ engineBridge: FlutterImplicitEngineBridge) {
     GeneratedPluginRegistrant.register(with: engineBridge.pluginRegistry)
+    guard let registrar = engineBridge.pluginRegistry.registrar(
+      forPlugin: "HrBroadcasterPlugin"
+    ) else {
+      NSLog("Could not register the heart-rate broadcaster plugin")
+      return
+    }
     HrBroadcasterPlugin.register(
-      with: engineBridge.pluginRegistry.registrar(forPlugin: "HrBroadcasterPlugin")
+      with: registrar
     )
   }
 }
