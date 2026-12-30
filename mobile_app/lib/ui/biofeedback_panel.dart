@@ -4,6 +4,7 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 
 import '../ble/biofeedback_service.dart';
+import 'widgets/premium_components.dart';
 
 class BiofeedbackPanel extends StatefulWidget {
   const BiofeedbackPanel({
@@ -120,7 +121,9 @@ class _BiofeedbackPanelState extends State<BiofeedbackPanel> {
                         TextStyle(color: Theme.of(context).colorScheme.error),
                   ),
                 const SizedBox(height: 12),
-                FilledButton.icon(
+                HapticActionButton(
+                  label: active ? 'Stop breathing session' : 'Start session',
+                  icon: active ? Icons.stop : Icons.play_arrow,
                   onPressed: !widget.connected
                       ? null
                       : () async {
@@ -143,9 +146,6 @@ class _BiofeedbackPanelState extends State<BiofeedbackPanel> {
                             }
                           }
                         },
-                  icon: Icon(active ? Icons.stop : Icons.play_arrow),
-                  label:
-                      Text(active ? 'Stop breathing session' : 'Start session'),
                 ),
                 if (!widget.connected)
                   const Text('Connect WHOOP to synchronize the wrist pulses.'),

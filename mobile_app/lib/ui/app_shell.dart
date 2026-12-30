@@ -6,6 +6,9 @@ import 'package:fl_chart/fl_chart.dart';
 import 'package:flutter/foundation.dart';
 // ignore: deprecated_member_use
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
+import 'package:flutter_tts/flutter_tts.dart';
+import 'package:geolocator/geolocator.dart';
 import 'package:health/health.dart';
 
 import '../biometrics/biometrics_engine.dart';
@@ -15,6 +18,7 @@ import '../ble/whoop_ble_service.dart';
 import '../integrations/automation_engine.dart';
 import '../integrations/healthkit_service.dart';
 import '../integrations/strava_service.dart';
+import '../protocol/whoop_fd4b.dart';
 import '../storage/app_database.dart';
 import 'advanced_performance_panel.dart';
 import 'ai_coach_panel.dart';
@@ -26,8 +30,24 @@ import 'metabolic_panel.dart';
 import 'progress_ring.dart';
 import 'report_backup_panel.dart';
 import 'trend_chart.dart';
+import 'theme/app_theme.dart';
+import 'widgets/premium_components.dart';
 
 enum AlarmMode { exactTime, sleepGoal, inTheGreen }
+
+enum _HealthSection { vitals, sleep, trends }
+
+enum _TrainSection { live, strength, history }
+
+enum _CoachPage {
+  overview,
+  journal,
+  vault,
+  reports,
+  automation,
+  settings,
+  breathwork
+}
 
 class AppShell extends StatefulWidget {
   const AppShell({super.key});
@@ -39,17 +59,10 @@ class AppShell extends StatefulWidget {
 class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
   static const _titles = [
     'Today',
-    'Health monitor',
-    'Smart haptic alarm',
-    'Workouts',
-    'Journal',
-    'Settings',
-    'More',
-    'Biofeedback',
-    'Lab vault',
-    'AI Coach',
-    'Reports & backup',
-    'Automation',
+    'Health',
+    'Train',
+    'Alarm',
+    'Coach',
   ];
 
   final _engine = BiometricsEngine();
@@ -60,6 +73,8 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
   final _journal = TextEditingController();
   final _caffeine = TextEditingController();
   final _csv = TextEditingController();
+  final _tts = FlutterTts();
+  final _workoutStopwatch = Stopwatch();
   late final Future<AppDatabase> _databaseFuture = AppDatabase.open();
   late final BiofeedbackService _biofeedback = BiofeedbackService(
     sendHapticPulse: () async {
@@ -77,6 +92,9 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
   HealthKitService? _health;
   List<HealthDataPoint> _healthPoints = [];
   StreamSubscription<HeartRateSample>? _hrSubscription;
+  StreamSubscription<int>? _batterySubscription;
+  StreamSubscription<Fd4bCommandResponse>? _commandResponseSubscription;
+  StreamSubscription<Position>? _positionSubscription;
   StreamSubscription<DateTime>? _doubleTapSubscription;
   StreamSubscription<DateTime>? _alarmFiredSubscription;
   Timer? _movementTimer;
@@ -85,8 +103,27 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
   String? _lastWidgetSnapshot;
   String? _pendingWidgetSnapshot;
   HeartRateSample? _latestHr;
+  int? _batteryPercent;
+  Fd4bCommandResponse? _lastFd4bResponse;
+  double? _latestStrain;
+  final List<Position> _routePositions = [];
+  final List<double> _liveHeartRateHistory = [];
+  Position? _lastPosition;
+  double _distanceMeters = 0;
+  double? _paceSecondsPerKm;
+  int _announcedKilometer = 0;
+  int? _lastSpokenHrZone;
+  bool _speechAvailable = false;
+  String? _gpsStatus;
+  String? _speechStatus;
   String? _status;
   int _tab = 0;
+  _HealthSection _healthSection = _HealthSection.vitals;
+  _TrainSection _trainSection = _TrainSection.live;
+  _CoachPage _coachPage = _CoachPage.overview;
+  int _trendPeriodDays = 7;
+  bool _liveWorkoutStarted = false;
+  int? _selectedNapMinutes;
   BiofeedbackSettings _biofeedbackSettings = const BiofeedbackSettings();
   AlarmMode _alarmMode = AlarmMode.exactTime;
   TimeOfDay _alarmTime = const TimeOfDay(hour: 7, minute: 0);
@@ -114,10 +151,16 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
     _caffeine.dispose();
     _csv.dispose();
     _hrSubscription?.cancel();
+    _batterySubscription?.cancel();
+    _commandResponseSubscription?.cancel();
+    _positionSubscription?.cancel();
     _doubleTapSubscription?.cancel();
     _alarmFiredSubscription?.cancel();
     _movementTimer?.cancel();
     _alarmCheckTimer?.cancel();
+    unawaited(_tts.stop().catchError((Object error) {
+      debugPrint('Could not stop workout voice cues: $error');
+    }));
     final ble = _ble;
     if (ble != null) {
       unawaited(ble.dispose().catchError((Object error, StackTrace stack) {
@@ -187,7 +230,9 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
     setState(() => _status = 'Working…');
     try {
       await action();
-      if (mounted) setState(() => _status = 'Done');
+      if (mounted && _status == 'Working…') {
+        setState(() => _status = 'Done');
+      }
     } catch (error) {
       if (mounted) setState(() => _status = 'Error: $error');
     }
@@ -260,7 +305,35 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
       if (stressScore != null) {
         unawaited(_biofeedback.evaluateStress(stressScore, at: sample.at));
       }
-      if (mounted) setState(() => _latestHr = sample);
+      if (mounted) {
+        setState(() {
+          _latestHr = sample;
+          if (_liveWorkoutStarted) {
+            _liveHeartRateHistory.add(sample.bpm.toDouble());
+            if (_liveHeartRateHistory.length > 300) {
+              _liveHeartRateHistory.removeAt(0);
+            }
+            _latestStrain = _engine.strainIndex(
+              _engine.edwardsTrimp(_liveHeartRateHistory, 190),
+            );
+          }
+        });
+        if (_liveWorkoutStarted) _announceHeartRateZone(sample.bpm);
+      }
+    });
+    await _batterySubscription?.cancel();
+    _batterySubscription = service.batteryPercent.listen((percent) {
+      if (mounted) setState(() => _batteryPercent = percent);
+    });
+    await _commandResponseSubscription?.cancel();
+    _commandResponseSubscription = service.commandResponses.listen((frame) {
+      if (![commandRunHapticsPattern, commandSetAlarmTime, commandDisableAlarm]
+          .contains(frame.opcode)) {
+        return;
+      }
+      if (mounted) {
+        setState(() => _lastFd4bResponse = frame);
+      }
     });
     await _doubleTapSubscription?.cancel();
     _doubleTapSubscription = service.doubleTaps.listen((at) {
@@ -342,6 +415,7 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
   }
 
   Future<void> _setAlarm() async {
+    _lastFd4bResponse = null;
     final whenUtc = _plannedAlarm();
     await _automation.scheduleWakeUpAlarm(whenUtc);
     try {
@@ -354,9 +428,11 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
   }
 
   Future<void> _disableAlarm() async {
+    _lastFd4bResponse = null;
     await _ble!.disableAlarm();
     await _automation.cancelScheduledWakeUpAlarm();
     _scheduleAlarmCheck(null);
+    if (mounted) setState(() => _selectedNapMinutes = null);
   }
 
   void _applyAutomationOutcome(RecoveryAutomationOutcome outcome) {
@@ -414,39 +490,245 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
       case 0:
         return _today(db);
       case 1:
-        return _monitor(db);
+        return _healthTab(db);
       case 2:
-        return _alarm();
+        return _train(db);
       case 3:
-        return _workouts(db);
+        return _alarm();
       case 4:
-        return _journalPage(db);
-      case 5:
-        return _settings();
-      case 6:
-        return _more();
-      case 7:
-        return BiofeedbackPanel(
-          service: _biofeedback,
-          connected: _ble != null,
-          settings: _biofeedbackSettings,
-          onSettingsChanged: _updateBiofeedbackSettings,
-        );
-      case 8:
-        return LabVaultPanel(database: db);
-      case 9:
-        return AiCoachPanel(database: db);
-      case 10:
-        return ReportBackupPanel(database: db);
-      case 11:
-        return AutomationPanel(
-          engine: _automation,
-          currentRecovery: _latestRecoveryScore,
-          onApply: _applyAutomationOutcome,
-          onUpdateWidget: _publishCurrentWidgetScores,
-        );
+        return _coach(db);
       default:
-        return _settings();
+        return _today(db);
+    }
+  }
+
+  Future<void> _showStrapControls(AppDatabase db) async {
+    await showModalBottomSheet<void>(
+      context: context,
+      backgroundColor: AppTheme.surface,
+      showDragHandle: true,
+      builder: (sheetContext) => SafeArea(
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(16, 4, 16, 20),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Align(
+                alignment: Alignment.centerLeft,
+                child: Text(
+                  _ble == null ? 'Connect your strap' : 'Strap controls',
+                  style: Theme.of(context).textTheme.titleLarge,
+                ),
+              ),
+              const SizedBox(height: 8),
+              ListTile(
+                leading: Icon(
+                  _ble == null ? Icons.bluetooth_searching : Icons.sync,
+                  color: AppTheme.cyan,
+                ),
+                title: Text(_ble == null ? 'Connect strap' : 'Sync history'),
+                subtitle: Text(
+                  _ble == null
+                      ? 'Find and connect to a nearby supported strap'
+                      : 'Import newly captured records to this device',
+                ),
+                onTap: () {
+                  Navigator.pop(sheetContext);
+                  _run(() async {
+                    if (_ble == null) {
+                      await _connect();
+                    } else {
+                      await _ble!.startHistoricalSync();
+                    }
+                  });
+                },
+              ),
+              ListTile(
+                leading: const Icon(Icons.vibration, color: AppTheme.violet),
+                title: const Text('Test wrist buzz'),
+                subtitle: Text(
+                  _ble == null ? 'Connect first' : 'Send a short test pulse',
+                ),
+                enabled: _ble != null,
+                onTap: _ble == null
+                    ? null
+                    : () {
+                        Navigator.pop(sheetContext);
+                        _run(_ble!.testHaptic);
+                      },
+              ),
+              if (_ble != null)
+                ListTile(
+                  leading:
+                      const Icon(Icons.battery_5_bar, color: AppTheme.cyan),
+                  title: const Text('Battery'),
+                  trailing: Text(
+                    _batteryPercent == null
+                        ? 'Waiting for reading'
+                        : '$_batteryPercent%',
+                  ),
+                ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  Future<void> _showQuickActions(AppDatabase db) async {
+    await showModalBottomSheet<void>(
+      context: context,
+      backgroundColor: AppTheme.surface,
+      showDragHandle: true,
+      builder: (sheetContext) => SafeArea(
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(16, 0, 16, 20),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Align(
+                alignment: Alignment.centerLeft,
+                child: Text(
+                  'Quick actions',
+                  style: Theme.of(context).textTheme.titleLarge,
+                ),
+              ),
+              ListTile(
+                leading: const Icon(Icons.play_circle_outline,
+                    color: AppTheme.emerald),
+                title: const Text('Start Live Workout'),
+                subtitle: const Text('Open the live training view'),
+                onTap: () {
+                  Navigator.pop(sheetContext);
+                  HapticFeedback.lightImpact();
+                  final wasStarted = _liveWorkoutStarted;
+                  setState(() {
+                    _tab = 2;
+                    _trainSection = _TrainSection.live;
+                  });
+                  if (!wasStarted) unawaited(_toggleLiveWorkout());
+                },
+              ),
+              ListTile(
+                leading: const Icon(Icons.edit_note, color: AppTheme.cyan),
+                title: const Text('Log Habit / Caffeine'),
+                subtitle: const Text('Add a journal note or caffeine dose'),
+                onTap: () {
+                  Navigator.pop(sheetContext);
+                  _showQuickLogDialog(db);
+                },
+              ),
+              ListTile(
+                leading: const Icon(Icons.vibration, color: AppTheme.violet),
+                title: const Text('Test Wrist Buzz'),
+                subtitle: Text(_ble == null
+                    ? 'Connect a strap first'
+                    : 'Send a short test pulse'),
+                enabled: _ble != null,
+                onTap: _ble == null
+                    ? null
+                    : () {
+                        Navigator.pop(sheetContext);
+                        _run(_ble!.testHaptic);
+                      },
+              ),
+              ListTile(
+                leading: const Icon(Icons.sync, color: AppTheme.amber),
+                title: const Text('Sync Now'),
+                subtitle: Text(_ble == null
+                    ? 'Connect and sync strap'
+                    : 'Sync strap history'),
+                onTap: () {
+                  Navigator.pop(sheetContext);
+                  _run(() async {
+                    if (_ble == null) {
+                      await _connect();
+                    } else {
+                      await _ble!.startHistoricalSync();
+                    }
+                  });
+                },
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  Future<void> _showQuickLogDialog(AppDatabase db) async {
+    final habitController = TextEditingController();
+    final caffeineController = TextEditingController();
+    try {
+      final result = await showDialog<(String, String)>(
+        context: context,
+        builder: (dialogContext) => AlertDialog(
+          title: const Text('Log habit or caffeine'),
+          content: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              TextField(
+                controller: habitController,
+                autofocus: true,
+                decoration: const InputDecoration(
+                  labelText: 'Habit, mood, or note',
+                ),
+              ),
+              const SizedBox(height: 12),
+              TextField(
+                controller: caffeineController,
+                keyboardType:
+                    const TextInputType.numberWithOptions(decimal: true),
+                decoration: const InputDecoration(
+                  labelText: 'Caffeine amount (mg, optional)',
+                ),
+              ),
+            ],
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(dialogContext),
+              child: const Text('Cancel'),
+            ),
+            HapticActionButton(
+              label: 'Save',
+              icon: Icons.check,
+              onPressed: () => Navigator.pop(
+                dialogContext,
+                (habitController.text.trim(), caffeineController.text.trim()),
+              ),
+            ),
+          ],
+        ),
+      );
+      if (result == null) return;
+      final habit = result.$1;
+      final caffeine = result.$2.isEmpty ? null : double.tryParse(result.$2);
+      if (habit.isEmpty && result.$2.isEmpty) {
+        if (mounted) {
+          setState(() => _status = 'Add a habit note or caffeine amount.');
+        }
+        return;
+      }
+      if (result.$2.isNotEmpty &&
+          (caffeine == null || !caffeine.isFinite || caffeine <= 0)) {
+        if (mounted) {
+          setState(
+              () => _status = 'Caffeine amount must be greater than zero.');
+        }
+        return;
+      }
+      await _run(() async {
+        if (habit.isNotEmpty) {
+          await db.appendJournal(category: 'daily', value: habit);
+        }
+        if (caffeine != null) {
+          await db.appendCaffeine(caffeine);
+        }
+      });
+    } finally {
+      habitController.dispose();
+      caffeineController.dispose();
     }
   }
 
@@ -469,18 +751,22 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
           _strava ??= StravaService(db);
           return Scaffold(
             appBar: AppBar(
-              title: Text(_titles[_tab]),
+              title: Text(
+                _titles[_tab],
+                style: Theme.of(context).textTheme.titleLarge?.copyWith(
+                      fontWeight: FontWeight.w700,
+                      letterSpacing: -0.3,
+                    ),
+              ),
               actions: [
-                IconButton(
-                  tooltip: _ble == null ? 'Connect WHOOP' : 'Sync history',
-                  onPressed: () => _run(() async {
-                    if (_ble == null) {
-                      await _connect();
-                    } else {
-                      await _ble!.startHistoricalSync();
-                    }
-                  }),
-                  icon: Icon(_ble == null ? Icons.bluetooth : Icons.sync),
+                Padding(
+                  padding: const EdgeInsets.only(right: 12),
+                  child: StrapStatusPill(
+                    connected: _ble != null,
+                    heartRate: _latestHr?.bpm,
+                    batteryPercent: _batteryPercent,
+                    onTap: () => _showStrapControls(db),
+                  ),
                 ),
               ],
             ),
@@ -500,22 +786,48 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
                 ],
               ),
             ),
+            floatingActionButton: _tab == 0
+                ? FloatingActionButton.extended(
+                    onPressed: () {
+                      HapticFeedback.lightImpact();
+                      _showQuickActions(db);
+                    },
+                    icon: const Icon(Icons.add),
+                    label: const Text('Quick add'),
+                  )
+                : null,
             bottomNavigationBar: NavigationBar(
-              selectedIndex: _tab >= 6 ? 6 : _tab,
-              onDestinationSelected: (index) => setState(() => _tab = index),
+              selectedIndex: _tab,
+              onDestinationSelected: (index) {
+                HapticFeedback.lightImpact();
+                setState(() => _tab = index);
+              },
               destinations: const [
-                NavigationDestination(icon: Icon(Icons.today), label: 'Today'),
                 NavigationDestination(
-                    icon: Icon(Icons.monitor_heart), label: 'Monitor'),
-                NavigationDestination(icon: Icon(Icons.alarm), label: 'Alarm'),
+                  icon: Icon(Icons.today_outlined),
+                  selectedIcon: Icon(Icons.today),
+                  label: 'Today',
+                ),
                 NavigationDestination(
-                    icon: Icon(Icons.directions_run), label: 'Workouts'),
+                  icon: Icon(Icons.monitor_heart_outlined),
+                  selectedIcon: Icon(Icons.monitor_heart),
+                  label: 'Health',
+                ),
                 NavigationDestination(
-                    icon: Icon(Icons.edit_note), label: 'Journal'),
+                  icon: Icon(Icons.fitness_center_outlined),
+                  selectedIcon: Icon(Icons.fitness_center),
+                  label: 'Train',
+                ),
                 NavigationDestination(
-                    icon: Icon(Icons.settings), label: 'Settings'),
+                  icon: Icon(Icons.alarm_outlined),
+                  selectedIcon: Icon(Icons.alarm),
+                  label: 'Alarm',
+                ),
                 NavigationDestination(
-                    icon: Icon(Icons.more_horiz), label: 'More'),
+                  icon: Icon(Icons.auto_awesome_outlined),
+                  selectedIcon: Icon(Icons.auto_awesome),
+                  label: 'Coach',
+                ),
               ],
             ),
           );
@@ -531,13 +843,24 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
           }
           final data = snapshot.data!;
           return ListView(
-            padding: const EdgeInsets.all(16),
+            padding: const EdgeInsets.fromLTRB(16, 8, 16, 104),
             children: [
               Text(
-                'Your day, at a glance',
-                style: Theme.of(context).textTheme.headlineSmall,
+                DateTime.now().toLocal().toIso8601String().substring(0, 10),
+                style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                      color: const Color(0xff9aa6ba),
+                      letterSpacing: 0.6,
+                    ),
               ),
-              const SizedBox(height: 12),
+              const SizedBox(height: 4),
+              Text(
+                'Your day, at a glance',
+                style: Theme.of(context).textTheme.headlineSmall?.copyWith(
+                      fontWeight: FontWeight.w700,
+                      letterSpacing: -0.5,
+                    ),
+              ),
+              const SizedBox(height: 16),
               Row(
                 children: [
                   Expanded(
@@ -547,7 +870,8 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
                       detail: data.recoveryScore == null
                           ? 'Need more HRV data'
                           : 'estimated / 100',
-                      color: const Color(0xff9bf26b),
+                      color: AppTheme.emerald,
+                      glow: data.recoveryScore != null,
                     ),
                   ),
                   const SizedBox(width: 8),
@@ -556,10 +880,8 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
                       label: 'Strain',
                       value: data.strain,
                       maxValue: 21,
-                      detail: data.strain == null
-                          ? 'No HR samples'
-                          : 'sample estimate / 21',
-                      color: const Color(0xffffb454),
+                      detail: data.strain == null ? 'No HR samples' : 'of 21',
+                      color: AppTheme.amber,
                     ),
                   ),
                   const SizedBox(width: 8),
@@ -573,36 +895,196 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
                       detail: data.sleepHours == null
                           ? 'No sleep-stage data'
                           : '${data.sleepHours!.toStringAsFixed(1)} / ${_sleepGoalHours.toStringAsFixed(0)} h',
-                      color: const Color(0xff9e8cff),
+                      color: AppTheme.violet,
                     ),
                   ),
                 ],
               ),
-              const SizedBox(height: 12),
-              _metricCard(
-                'Live heart rate',
-                data.heartRate == null ? 'No sample' : '${data.heartRate} bpm',
+              const SizedBox(height: 16),
+              GlassCard(
+                padding: const EdgeInsets.all(16),
+                child: Row(
+                  children: [
+                    Container(
+                      width: 42,
+                      height: 42,
+                      decoration: BoxDecoration(
+                        color: AppTheme.violet.withAlpha(28),
+                        borderRadius: BorderRadius.circular(14),
+                      ),
+                      child: const Icon(Icons.bedtime, color: AppTheme.violet),
+                    ),
+                    const SizedBox(width: 12),
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text('Sleep Coach',
+                              style: Theme.of(context).textTheme.titleMedium),
+                          const SizedBox(height: 4),
+                          Text(
+                            'Bed ${_bedtime.format(context)}  ·  Wake ${TimeOfDay.fromDateTime(_plannedAlarm().toLocal()).format(context)}',
+                            style: Theme.of(context).textTheme.bodySmall,
+                          ),
+                        ],
+                      ),
+                    ),
+                    const Icon(Icons.chevron_right, color: Color(0xff778195)),
+                  ],
+                ),
+                onTap: () => setState(() => _tab = 3),
               ),
-              _metricCard(
-                'RMSSD',
-                data.hrvMs == null
-                    ? 'No R-R sample'
-                    : '${data.hrvMs!.toStringAsFixed(1)} ms',
+              const SizedBox(height: 14),
+              GlassCard(
+                padding: const EdgeInsets.all(16),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Row(
+                      children: [
+                        Expanded(
+                          child: Text(
+                            'Streaks & badges',
+                            style: Theme.of(context).textTheme.titleMedium,
+                          ),
+                        ),
+                        if (data.recoveryScore != null)
+                          _badgeChip(
+                            data.recoveryScore! >= 67
+                                ? 'Recovery ready'
+                                : 'Recovery reset',
+                            data.recoveryScore! >= 67
+                                ? AppTheme.emerald
+                                : AppTheme.amber,
+                          ),
+                      ],
+                    ),
+                    const SizedBox(height: 12),
+                    _journalStreak(db),
+                    const SizedBox(height: 8),
+                    Wrap(
+                      spacing: 8,
+                      children: [
+                        if (data.sleepHours != null &&
+                            data.sleepHours! >= _sleepGoalHours)
+                          _badgeChip('Sleep goal', AppTheme.violet),
+                        if (_strainTargetCap != null)
+                          _badgeChip('Smart target', AppTheme.cyan),
+                        if (data.sleepHours == null &&
+                            _strainTargetCap == null &&
+                            data.recoveryScore == null)
+                          const Text(
+                            'Your consistency badges will appear here.',
+                            style: TextStyle(color: Color(0xff8994a6)),
+                          ),
+                      ],
+                    ),
+                  ],
+                ),
               ),
+              const SizedBox(height: 14),
+              _journalSummary(db),
               if (_strainTargetCap != null)
                 _metricCard(
                   'Automated strain target cap',
                   '${_strainTargetCap!.toStringAsFixed(1)} / 21',
                 ),
-              _metricCard('Historical records',
-                  '${data.sensorRows.length} stored locally'),
-              const SizedBox(height: 12),
+              const SizedBox(height: 16),
               _notice(BiometricsEngine.disclaimer),
-              _notice(
-                'Recovery, strain, and sleep rings use only data available on this device. '
-                'Sample-based strain and recovery are estimates, not clinical or WHOOP scores.',
+            ],
+          );
+        },
+      );
+
+  Widget _badgeChip(String label, Color color) => Chip(
+        avatar: Icon(Icons.stars, size: 15, color: color),
+        label: Text(label),
+        visualDensity: VisualDensity.compact,
+        side: BorderSide(color: color.withAlpha(90)),
+      );
+
+  Widget _journalStreak(AppDatabase db) =>
+      FutureBuilder<List<Map<String, Object?>>>(
+        future: db.recentJournalEntries(limit: 100),
+        builder: (context, snapshot) {
+          if (snapshot.hasError) {
+            return const Text('Journal streak unavailable');
+          }
+          final dates = <String>{};
+          for (final entry in snapshot.data ?? const []) {
+            final timestamp = entry['created_at_ms'] as int?;
+            if (timestamp == null) continue;
+            dates.add(
+              DateTime.fromMillisecondsSinceEpoch(timestamp, isUtc: true)
+                  .toLocal()
+                  .toIso8601String()
+                  .substring(0, 10),
+            );
+          }
+          var day = DateTime.now();
+          String key(DateTime value) =>
+              value.toIso8601String().substring(0, 10);
+          if (!dates.contains(key(day))) {
+            day = day.subtract(const Duration(days: 1));
+          }
+          var streak = 0;
+          while (dates.contains(key(day)) && streak < 365) {
+            streak++;
+            day = day.subtract(const Duration(days: 1));
+          }
+          return Row(
+            children: [
+              const Icon(Icons.local_fire_department,
+                  color: AppTheme.amber, size: 20),
+              const SizedBox(width: 8),
+              Text(
+                streak == 0
+                    ? 'Start a journal streak today'
+                    : '$streak-day journal streak',
+                style: Theme.of(context).textTheme.bodyMedium,
               ),
             ],
+          );
+        },
+      );
+
+  Widget _journalSummary(AppDatabase db) =>
+      FutureBuilder<List<Map<String, Object?>>>(
+        future: db.recentJournalEntries(limit: 1),
+        builder: (context, snapshot) {
+          final latest =
+              snapshot.data?.isNotEmpty == true ? snapshot.data!.first : null;
+          return GlassCard(
+            padding: const EdgeInsets.all(16),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Row(
+                  children: [
+                    const Icon(Icons.menu_book_outlined, color: AppTheme.cyan),
+                    const SizedBox(width: 8),
+                    Expanded(
+                      child: Text('Daily journal',
+                          style: Theme.of(context).textTheme.titleMedium),
+                    ),
+                    TextButton(
+                      onPressed: () => _showQuickLogDialog(db),
+                      child: const Text('Add'),
+                    ),
+                  ],
+                ),
+                Text(
+                  latest == null
+                      ? 'Capture a habit, mood, or note to spot patterns over time.'
+                      : latest['value'] as String,
+                  maxLines: 2,
+                  overflow: TextOverflow.ellipsis,
+                  style: Theme.of(context).textTheme.bodyMedium?.copyWith(
+                        color: const Color(0xffc3ccda),
+                      ),
+                ),
+              ],
+            ),
           );
         },
       );
@@ -695,6 +1177,7 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
     final sleepHours =
         resolvedSleepSeconds == 0 ? null : resolvedSleepSeconds / 3600;
     _latestRecoveryScore = recovery;
+    _latestStrain = strain;
     final data = _DashboardData(
       sensorRows: sensorRows,
       liveRows: liveRows,
@@ -717,6 +1200,34 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
     return data;
   }
 
+  Widget _healthTab(AppDatabase db) => Column(
+        children: [
+          Padding(
+            padding: const EdgeInsets.fromLTRB(16, 0, 16, 4),
+            child: SegmentPills<_HealthSection>(
+              options: const [
+                SegmentOption(_HealthSection.vitals, 'Vitals'),
+                SegmentOption(_HealthSection.sleep, 'Sleep'),
+                SegmentOption(_HealthSection.trends, 'Trends'),
+              ],
+              selected: _healthSection,
+              onSelected: (section) {
+                setState(() => _healthSection = section);
+              },
+            ),
+          ),
+          Expanded(
+            child: AnimatedSwitcher(
+              duration: const Duration(milliseconds: 220),
+              child: KeyedSubtree(
+                key: ValueKey(_healthSection),
+                child: _monitor(db),
+              ),
+            ),
+          ),
+        ],
+      );
+
   Widget _monitor(AppDatabase db) => FutureBuilder<_DashboardData>(
         future: _loadDashboard(db),
         builder: (context, snapshot) {
@@ -725,8 +1236,22 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
             return const Center(child: CircularProgressIndicator());
           }
           final data = snapshot.data!;
-          final sensorRows = data.sensorRows.reversed.toList();
-          final liveRows = data.liveRows.reversed.toList();
+          final cutoff = DateTime.now()
+              .toUtc()
+              .subtract(Duration(
+                days: _healthSection == _HealthSection.trends
+                    ? _trendPeriodDays
+                    : 7,
+              ))
+              .millisecondsSinceEpoch;
+          final sensorRows = data.sensorRows.reversed.where((row) {
+            final timestamp = row['hardware_timestamp_ms'] as int?;
+            return timestamp != null && timestamp >= cutoff;
+          }).toList();
+          final liveRows = data.liveRows.reversed.where((row) {
+            final timestamp = row['sample_timestamp_ms'] as int?;
+            return timestamp != null && timestamp >= cutoff;
+          }).toList();
           final rates = [
             for (final row in sensorRows)
               if (row['heart_rate_bpm'] is int)
@@ -735,7 +1260,6 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
               if (row['heart_rate_bpm'] is int)
                 (row['heart_rate_bpm'] as int).toDouble(),
           ];
-          final hrSpots = _spots(rates);
           final rr = _allRrIntervals(data);
           final respRate =
               (rr.isEmpty ? null : _engine.respiratoryRateFromRr(rr)) ??
@@ -777,71 +1301,101 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
                   temperatureDeviationC: tempDeviation,
                   restingHrZ: restingHrZ,
                 );
-          final balance = _fitnessBalance(data.liveRows);
+          final balance = _fitnessBalance(liveRows);
           final balanceSeries = [
             TrendSeries(
               label: 'CTL',
               points: balance.ctl,
-              color: const Color(0xff9bf26b),
+              color: AppTheme.emerald,
             ),
             TrendSeries(
               label: 'ATL',
               points: balance.atl,
-              color: const Color(0xffffb454),
+              color: AppTheme.amber,
             ),
             TrendSeries(
               label: 'TSB',
               points: balance.tsb,
-              color: const Color(0xff9e8cff),
+              color: AppTheme.violet,
             ),
           ];
+          if (_healthSection == _HealthSection.sleep) {
+            return _sleepSection(data);
+          }
+          if (_healthSection == _HealthSection.trends) {
+            final hrvValues = [
+              for (final row in [...sensorRows, ...liveRows])
+                if (_rrFromRow(row).length >= 2)
+                  _engine.hrvFromRr(_rrFromRow(row)).rmssdMs,
+            ];
+            return ListView(
+              padding: const EdgeInsets.fromLTRB(16, 8, 16, 24),
+              children: [
+                SegmentPills<int>(
+                  options: const [
+                    SegmentOption(7, '7D'),
+                    SegmentOption(30, '30D'),
+                    SegmentOption(90, '90D'),
+                  ],
+                  selected: _trendPeriodDays,
+                  onSelected: (days) {
+                    setState(() => _trendPeriodDays = days);
+                  },
+                ),
+                const SizedBox(height: 8),
+                TrendChart(
+                  title: 'Heart rate · $_trendPeriodDays days',
+                  series: [
+                    TrendSeries(
+                      label: 'bpm',
+                      points: _spots(rates),
+                      color: AppTheme.crimson,
+                    ),
+                  ],
+                  unit: 'bpm',
+                ),
+                TrendChart(
+                  title: 'HRV · recent samples',
+                  series: [
+                    TrendSeries(
+                      label: 'RMSSD',
+                      points: _spots(hrvValues),
+                      color: AppTheme.cyan,
+                    ),
+                  ],
+                  unit: 'ms',
+                ),
+                TrendChart(
+                  title: 'Training load · CTL / ATL / TSB',
+                  series: balanceSeries,
+                  unit: 'load',
+                ),
+                _habitHeatmap(db),
+                _notice(
+                  'The journal heatmap shows logged days, not a causal or medical correlation.',
+                ),
+              ],
+            );
+          }
           return ListView(
-            padding: const EdgeInsets.all(16),
+            padding: const EdgeInsets.fromLTRB(16, 8, 16, 24),
             children: [
-              TrendChart(
-                title: 'Heart rate',
-                series: [
-                  TrendSeries(
-                    label: 'bpm',
-                    points: hrSpots,
-                    color: const Color(0xffff6b6b),
-                  ),
-                ],
-                unit: 'bpm',
+              Text(
+                'Vitals',
+                style: Theme.of(context).textTheme.titleLarge?.copyWith(
+                      fontWeight: FontWeight.w700,
+                    ),
               ),
               const SizedBox(height: 12),
-              _metricCard('HRV (RMSSD)',
-                  hrv == null ? 'Unavailable' : '${hrv.toStringAsFixed(1)} ms'),
-              _metricCard(
-                'Resting / lowest observed heart rate',
-                restingHr == null
-                    ? 'Unavailable'
-                    : '${restingHr.toStringAsFixed(0)} bpm',
+              _vitalsGrid(
+                data: data,
+                respRate: respRate,
+                tempDeviation: tempDeviation,
+                stress: stress,
+                illness: illness,
+                balance: balance,
               ),
-              _metricCard(
-                'Respiratory rate',
-                respRate == null
-                    ? 'Need 12+ valid R-R intervals'
-                    : '${respRate.toStringAsFixed(1)} /min',
-              ),
-              _metricCard(
-                  'Skin temperature', _latestTemperature(data.sensorRows)),
-              _metricCard(
-                'Temperature deviation',
-                tempDeviation == null
-                    ? 'Need a personal baseline'
-                    : '${tempDeviation.toStringAsFixed(2)} °C',
-              ),
-              _metricCard('Stress estimate',
-                  stress == null ? 'Unavailable' : '${stress.round()} / 100'),
-              _metricCard('Illness radar',
-                  illness == null ? 'Unavailable' : '${illness.round()} / 100'),
-              const SizedBox(height: 12),
-              TrendChart(
-                title: 'Training load balance · CTL / ATL / TSB',
-                series: balanceSeries,
-                unit: 'load',
-              ),
+              const SizedBox(height: 16),
               ClinicalAnalyticsPanel(
                 result: hrvExplorer,
                 rrIntervalsMs: rr,
@@ -862,14 +1416,454 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
               ),
               _notice(
                 'RHR is shown as the lowest captured heart rate, not a validated resting measurement. '
-                'Stress, illness radar, and CTL/ATL/TSB are experimental estimates from local samples. '
-                'They are not diagnoses or medical advice.',
+                'Stress, illness radar, SpO2, and CTL/ATL/TSB depend on available local data and are estimates, not diagnoses.',
               ),
             ],
           );
         },
       );
 
+  Widget _vitalsGrid({
+    required _DashboardData data,
+    required double? respRate,
+    required double? tempDeviation,
+    required double? stress,
+    required double? illness,
+    required _FitnessBalance balance,
+  }) {
+    final width = (MediaQuery.sizeOf(context).width - 44) / 2;
+    final sevenDayCutoff = DateTime.now()
+        .toUtc()
+        .subtract(const Duration(days: 7))
+        .millisecondsSinceEpoch;
+    final sevenDaySensorRows = data.sensorRows.where((row) {
+      final timestamp = row['hardware_timestamp_ms'] as int?;
+      return timestamp != null && timestamp >= sevenDayCutoff;
+    }).toList();
+    final sevenDayLiveRows = data.liveRows.where((row) {
+      final timestamp = row['sample_timestamp_ms'] as int?;
+      return timestamp != null && timestamp >= sevenDayCutoff;
+    }).toList();
+    final hrvValues = [
+      for (final row in sevenDaySensorRows.reversed)
+        if (_rrFromRow(row).length >= 2)
+          _engine.hrvFromRr(_rrFromRow(row)).rmssdMs,
+    ];
+    final respValues = [
+      for (final row in sevenDaySensorRows.reversed)
+        if (_rrFromRow(row).length >= 12)
+          _engine.respiratoryRateFromRr(_rrFromRow(row)),
+    ].whereType<double>().toList();
+    final heartValues = [
+      for (final row in sevenDaySensorRows.reversed)
+        if (row['heart_rate_bpm'] is int)
+          (row['heart_rate_bpm'] as int).toDouble(),
+      for (final row in sevenDayLiveRows.reversed)
+        if (row['heart_rate_bpm'] is int)
+          (row['heart_rate_bpm'] as int).toDouble(),
+    ];
+    final temperatureValues = [
+      for (final row in sevenDaySensorRows.reversed)
+        if (row['skin_temperature_c'] is num)
+          (row['skin_temperature_c'] as num).toDouble(),
+    ];
+    final oxygenValues = [
+      for (final row in sevenDaySensorRows.reversed)
+        if (row['spo2_percent'] is num) (row['spo2_percent'] as num).toDouble(),
+      ..._healthValuesByName('oxygen', cutoff: sevenDayCutoff),
+    ];
+    final allHeartValues = [
+      for (final row in data.sensorRows)
+        if (row['heart_rate_bpm'] is int)
+          (row['heart_rate_bpm'] as int).toDouble(),
+      for (final row in data.liveRows)
+        if (row['heart_rate_bpm'] is int)
+          (row['heart_rate_bpm'] as int).toDouble(),
+    ];
+    final baselineHrv = _hrvBaseline(data.sensorRows);
+    final stressValues = <double>[];
+    final illnessValues = <double>[];
+    for (final row in sevenDaySensorRows.reversed) {
+      final bpm = row['heart_rate_bpm'] as int?;
+      final rr = _rrFromRow(row);
+      if (bpm != null && rr.length >= 2 && baselineHrv.length >= 2) {
+        stressValues.add(
+          _engine.stressScore(
+            hrvZ: _zScore(_engine.hrvFromRr(rr).rmssdMs, baselineHrv),
+            restingHrZ: _zScore(bpm.toDouble(), allHeartValues),
+          ),
+        );
+      }
+      final temperature = row['skin_temperature_c'] as num?;
+      if (bpm != null && temperature != null && temperatureValues.length >= 3) {
+        final value = temperature.toDouble();
+        final baseline =
+            temperatureValues.where((sample) => sample != value).toList();
+        if (baseline.length >= 2) {
+          final deviation = _engine.skinTemperatureDeviation(value, baseline);
+          if (deviation != null) {
+            illnessValues.add(
+              _engine.illnessRadar(
+                temperatureDeviationC: deviation,
+                restingHrZ: _zScore(bpm.toDouble(), allHeartValues),
+              ),
+            );
+          }
+        }
+      }
+    }
+    final spo2 = _healthValueByName('oxygen') ??
+        _numericField(sevenDaySensorRows, 'spo2_percent');
+    final vo2Values = _healthValuesByName('vo2', cutoff: sevenDayCutoff);
+    final vo2 = vo2Values.isEmpty ? _healthValueByName('vo2') : vo2Values.last;
+    final balanceText = balance.ctl.isEmpty
+        ? 'No load data'
+        : 'CTL ${balance.ctl.last.y.toStringAsFixed(1)} · '
+            'ATL ${balance.atl.last.y.toStringAsFixed(1)} · '
+            'TSB ${balance.tsb.last.y.toStringAsFixed(1)}';
+    final tiles = <Widget>[
+      _vitalTile(
+        'HRV',
+        data.hrvMs == null ? '—' : '${data.hrvMs!.toStringAsFixed(1)} ms',
+        AppTheme.cyan,
+        hrvValues,
+      ),
+      _vitalTile(
+        'RHR',
+        data.restingHr == null
+            ? '—'
+            : '${data.restingHr!.toStringAsFixed(0)} bpm',
+        AppTheme.emerald,
+        heartValues,
+      ),
+      _vitalTile(
+        'Resp rate',
+        respRate == null ? '—' : '${respRate.toStringAsFixed(1)} /min',
+        AppTheme.violet,
+        respValues,
+      ),
+      _vitalTile(
+        'Skin temp',
+        tempDeviation == null
+            ? _latestTemperature(data.sensorRows)
+            : '${tempDeviation.toStringAsFixed(2)} °C from baseline',
+        AppTheme.amber,
+        temperatureValues,
+      ),
+      _vitalTile(
+        'SpO2',
+        spo2 == null ? 'Unavailable' : '${spo2.toStringAsFixed(1)}%',
+        AppTheme.cyan,
+        oxygenValues,
+      ),
+      _vitalTile(
+        'Stress',
+        stress == null ? 'Unavailable' : '${stress.round()} / 100',
+        AppTheme.amber,
+        stressValues,
+      ),
+      _vitalTile(
+        'Illness radar',
+        illness == null ? 'Unavailable' : '${illness.round()} / 100',
+        AppTheme.crimson,
+        illnessValues,
+      ),
+      _vitalTile(
+        'VO2 Max',
+        vo2 == null ? 'Unavailable' : '${vo2.toStringAsFixed(1)} ml/kg/min',
+        AppTheme.emerald,
+        vo2Values,
+      ),
+      _vitalTile(
+        'CTL / ATL / TSB',
+        balanceText,
+        AppTheme.violet,
+        balance.tsb.map((spot) => spot.y).toList(),
+      ),
+    ];
+    return Wrap(
+      spacing: 12,
+      runSpacing: 12,
+      children: [
+        for (final tile in tiles) SizedBox(width: width, child: tile),
+      ],
+    );
+  }
+
+  Widget _vitalTile(
+    String title,
+    String value,
+    Color color,
+    List<double> samples,
+  ) =>
+      GlassCard(
+        padding: const EdgeInsets.all(14),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text(title,
+                style: Theme.of(context).textTheme.labelMedium?.copyWith(
+                      color: const Color(0xffaab4c4),
+                    )),
+            const SizedBox(height: 8),
+            Text(
+              value,
+              maxLines: 2,
+              overflow: TextOverflow.ellipsis,
+              style: Theme.of(context).textTheme.titleMedium?.copyWith(
+                    color: color,
+                    fontWeight: FontWeight.w700,
+                  ),
+            ),
+            const SizedBox(height: 8),
+            Align(
+              alignment: Alignment.centerRight,
+              child: MiniSparkline(
+                values: samples.length > 7
+                    ? samples.sublist(samples.length - 7)
+                    : samples,
+                color: color,
+              ),
+            ),
+          ],
+        ),
+      );
+
+  double? _numericField(List<Map<String, Object?>> rows, String key) {
+    for (final row in rows) {
+      final value = row[key];
+      if (value is num) return value.toDouble();
+    }
+    return null;
+  }
+
+  double? _healthValueByName(String fragment) {
+    final matching = _healthPoints
+        .where((point) =>
+            point.type.name.toLowerCase().contains(fragment.toLowerCase()) &&
+            point.value is NumericHealthValue)
+        .toList()
+      ..sort((a, b) => b.dateTo.compareTo(a.dateTo));
+    if (matching.isEmpty) return null;
+    return (matching.first.value as NumericHealthValue).numericValue.toDouble();
+  }
+
+  List<double> _healthValuesByName(
+    String fragment, {
+    int? cutoff,
+  }) {
+    final values = [
+      for (final point in _healthPoints)
+        if (point.type.name.toLowerCase().contains(fragment.toLowerCase()) &&
+            point.value is NumericHealthValue &&
+            (cutoff == null ||
+                point.dateTo.toUtc().millisecondsSinceEpoch >= cutoff))
+          (
+            point.dateTo.toUtc(),
+            (point.value as NumericHealthValue).numericValue.toDouble(),
+          ),
+    ]..sort((a, b) => a.$1.compareTo(b.$1));
+    return values.map((entry) => entry.$2).toList();
+  }
+
+  Widget _sleepSection(_DashboardData data) {
+    final rows = data.sleepRows.reversed.toList();
+    final totals = <String, int>{};
+    for (final row in rows) {
+      final stage = (row['stage'] as String? ?? 'Unknown').toLowerCase();
+      totals[stage] =
+          (totals[stage] ?? 0) + (row['duration_seconds'] as int? ?? 0);
+    }
+    final maxMinutes = rows.fold<double>(
+      0,
+      (largest, row) {
+        final minutes =
+            ((row['duration_seconds'] as int? ?? 0) / 60).toDouble();
+        return minutes > largest ? minutes : largest;
+      },
+    );
+    return ListView(
+      padding: const EdgeInsets.fromLTRB(16, 8, 16, 24),
+      children: [
+        GlassCard(
+          padding: const EdgeInsets.all(16),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text('Sleep hypnogram',
+                  style: Theme.of(context).textTheme.titleLarge),
+              const SizedBox(height: 4),
+              const Text('Touch a bar to inspect recorded sleep epochs.'),
+              const SizedBox(height: 16),
+              SizedBox(
+                height: 190,
+                child: rows.isEmpty
+                    ? const Center(
+                        child: Text('No recorded sleep stages yet'),
+                      )
+                    : BarChart(
+                        BarChartData(
+                          maxY: maxMinutes <= 0 ? 1 : maxMinutes * 1.15,
+                          gridData: const FlGridData(
+                            show: true,
+                            drawVerticalLine: false,
+                          ),
+                          borderData: FlBorderData(show: false),
+                          titlesData: const FlTitlesData(
+                            topTitles: AxisTitles(
+                              sideTitles: SideTitles(showTitles: false),
+                            ),
+                            rightTitles: AxisTitles(
+                              sideTitles: SideTitles(showTitles: false),
+                            ),
+                            bottomTitles: AxisTitles(
+                              sideTitles: SideTitles(showTitles: false),
+                            ),
+                          ),
+                          barTouchData: BarTouchData(
+                            enabled: true,
+                            touchTooltipData: BarTouchTooltipData(
+                              getTooltipItem:
+                                  (group, groupIndex, rod, rodIndex) {
+                                final row = rows[groupIndex];
+                                return BarTooltipItem(
+                                  '${row['stage']} · ${rod.toY.round()} min',
+                                  const TextStyle(color: Colors.white),
+                                );
+                              },
+                            ),
+                          ),
+                          barGroups: [
+                            for (var index = 0; index < rows.length; index++)
+                              BarChartGroupData(
+                                x: index,
+                                barRods: [
+                                  BarChartRodData(
+                                    toY: ((rows[index]['duration_seconds']
+                                                as int? ??
+                                            0) /
+                                        60),
+                                    color: _sleepStageColor(
+                                      rows[index]['stage'] as String?,
+                                    ),
+                                    width: 14,
+                                    borderRadius: BorderRadius.circular(5),
+                                  ),
+                                ],
+                              ),
+                          ],
+                        ),
+                      ),
+              ),
+            ],
+          ),
+        ),
+        const SizedBox(height: 12),
+        GlassCard(
+          padding: const EdgeInsets.all(16),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text('Stage breakdown',
+                  style: Theme.of(context).textTheme.titleMedium),
+              const SizedBox(height: 8),
+              if (totals.isEmpty)
+                const Text('Stage totals appear after sleep data is imported.')
+              else
+                for (final entry in totals.entries)
+                  ListTile(
+                    contentPadding: EdgeInsets.zero,
+                    leading: Icon(
+                      Icons.circle,
+                      size: 12,
+                      color: _sleepStageColor(entry.key),
+                    ),
+                    title: Text(entry.key),
+                    trailing: Text(
+                      '${(entry.value / 3600).toStringAsFixed(1)} h',
+                    ),
+                  ),
+            ],
+          ),
+        ),
+        _notice(
+          'Sleep stages are shown only when supplied by local records or Health data; this chart does not infer stages.',
+        ),
+      ],
+    );
+  }
+
+  Color _sleepStageColor(String? stage) {
+    final normalized = (stage ?? '').toLowerCase();
+    if (normalized.contains('deep')) return AppTheme.violet;
+    if (normalized.contains('rem')) return AppTheme.cyan;
+    if (normalized.contains('awake')) return AppTheme.amber;
+    return AppTheme.emerald;
+  }
+
+  Widget _habitHeatmap(AppDatabase db) =>
+      FutureBuilder<List<Map<String, Object?>>>(
+        future: db.recentJournalEntries(limit: 500),
+        builder: (context, snapshot) {
+          if (snapshot.hasError) return _errorView(snapshot.error!);
+          final counts = <String, int>{};
+          for (final entry in snapshot.data ?? const []) {
+            final timestamp = entry['created_at_ms'] as int?;
+            if (timestamp == null) continue;
+            final day =
+                DateTime.fromMillisecondsSinceEpoch(timestamp, isUtc: true)
+                    .toLocal()
+                    .toIso8601String()
+                    .substring(0, 10);
+            counts[day] = (counts[day] ?? 0) + 1;
+          }
+          final today = DateTime.now();
+          final start = today.subtract(const Duration(days: 89));
+          return GlassCard(
+            padding: const EdgeInsets.all(16),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text('Habit correlation heatmap',
+                    style: Theme.of(context).textTheme.titleMedium),
+                const SizedBox(height: 4),
+                const Text('Journal activity across the last 90 days'),
+                const SizedBox(height: 14),
+                GridView.builder(
+                  shrinkWrap: true,
+                  physics: const NeverScrollableScrollPhysics(),
+                  itemCount: 90,
+                  gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
+                    crossAxisCount: 13,
+                    crossAxisSpacing: 5,
+                    mainAxisSpacing: 5,
+                  ),
+                  itemBuilder: (context, index) {
+                    final date = start.add(Duration(days: index));
+                    final key = date.toIso8601String().substring(0, 10);
+                    final count = counts[key] ?? 0;
+                    return Tooltip(
+                      message: '$key · $count entries',
+                      child: DecoratedBox(
+                        decoration: BoxDecoration(
+                          color: count == 0
+                              ? const Color(0xff242c3a)
+                              : AppTheme.emerald.withAlpha(
+                                  (80 + count.clamp(1, 3) * 45)
+                                      .clamp(0, 255)
+                                      .toInt(),
+                                ),
+                          borderRadius: BorderRadius.circular(3),
+                        ),
+                      ),
+                    );
+                  },
+                ),
+              ],
+            ),
+          );
+        },
+      );
   List<FlSpot> _spots(List<double> values) => [
         for (var index = 0; index < values.length; index++)
           FlSpot(index.toDouble(), values[index]),
@@ -1122,114 +2116,938 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
     return math.max(0, (goalSeconds - totalSeconds) / 60).toDouble();
   }
 
+  Widget _train(AppDatabase db) => Column(
+        children: [
+          Padding(
+            padding: const EdgeInsets.fromLTRB(16, 0, 16, 4),
+            child: SegmentPills<_TrainSection>(
+              options: const [
+                SegmentOption(_TrainSection.live, 'Live GPS Coach'),
+                SegmentOption(_TrainSection.strength, 'Strength'),
+                SegmentOption(_TrainSection.history, 'History'),
+              ],
+              selected: _trainSection,
+              onSelected: (section) {
+                setState(() => _trainSection = section);
+              },
+            ),
+          ),
+          Expanded(
+            child: AnimatedSwitcher(
+              duration: const Duration(milliseconds: 220),
+              child: KeyedSubtree(
+                key: ValueKey(_trainSection),
+                child: switch (_trainSection) {
+                  _TrainSection.live => _liveWorkout(),
+                  _TrainSection.strength => _strengthPanel(db),
+                  _TrainSection.history => _workouts(db),
+                },
+              ),
+            ),
+          ),
+        ],
+      );
+
+  Widget _strengthPanel(AppDatabase db) => Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Padding(
+            padding: const EdgeInsets.fromLTRB(16, 8, 16, 8),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  'Strength & muscular load',
+                  style: Theme.of(context).textTheme.titleLarge,
+                ),
+                const SizedBox(height: 4),
+                const Text(
+                  'Sets, reps, weights, movement load, and cardio strain.',
+                ),
+              ],
+            ),
+          ),
+          Expanded(
+            child: AdvancedPerformancePanel(
+              database: db,
+              strava: _strava,
+              ble: _ble,
+              latestHeartRate: _latestHr,
+              sleepDebtMinutes: _healthSleepDebtMinutes(),
+            ),
+          ),
+        ],
+      );
+
+  Widget _liveWorkout() {
+    final bpm = _latestHr?.bpm;
+    final zone = bpm == null ? null : _hrZone(bpm);
+    final averagePace = _distanceMeters < 10
+        ? null
+        : _workoutStopwatch.elapsed.inSeconds / (_distanceMeters / 1000);
+    return ListView(
+      padding: const EdgeInsets.fromLTRB(16, 8, 16, 24),
+      children: [
+        GlassCard(
+          padding: const EdgeInsets.all(18),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Row(
+                children: [
+                  const Icon(Icons.route, color: AppTheme.cyan),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: Text(
+                      _liveWorkoutStarted
+                          ? 'Workout in progress'
+                          : 'Live GPS Coach',
+                      style: Theme.of(context).textTheme.titleLarge,
+                    ),
+                  ),
+                  if (_liveWorkoutStarted)
+                    const Icon(Icons.circle, size: 9, color: AppTheme.emerald),
+                ],
+              ),
+              const SizedBox(height: 14),
+              _routePreview(),
+              const SizedBox(height: 14),
+              Row(
+                children: [
+                  Expanded(
+                    child: _liveStat(
+                      'HEART RATE',
+                      bpm == null ? '—' : '$bpm bpm',
+                      AppTheme.crimson,
+                    ),
+                  ),
+                  const SizedBox(width: 10),
+                  Expanded(
+                    child: _liveStat(
+                      'STRAIN',
+                      _latestStrain?.toStringAsFixed(1) ?? '—',
+                      AppTheme.amber,
+                    ),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 10),
+              Row(
+                children: [
+                  Expanded(
+                    child: _liveStat(
+                      'DISTANCE',
+                      '${(_distanceMeters / 1000).toStringAsFixed(2)} km',
+                      AppTheme.cyan,
+                    ),
+                  ),
+                  const SizedBox(width: 10),
+                  Expanded(
+                    child: _liveStat(
+                      'AVG PACE',
+                      averagePace == null
+                          ? '— /km'
+                          : '${_formatPace(averagePace)} /km',
+                      AppTheme.emerald,
+                    ),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 10),
+              Text(
+                zone == null
+                    ? 'Waiting for heart rate'
+                    : 'Zone $zone · ${_zoneLabel(zone)}',
+                style: Theme.of(context).textTheme.titleMedium?.copyWith(
+                      color: AppTheme.cyan,
+                      fontWeight: FontWeight.w700,
+                    ),
+              ),
+              const SizedBox(height: 5),
+              Text(
+                'Elapsed ${_formatDuration(_workoutStopwatch.elapsed)}'
+                '${_paceSecondsPerKm == null ? '' : ' · Current pace ${_formatPace(_paceSecondsPerKm!)} /km'}',
+                style: Theme.of(context).textTheme.bodySmall,
+              ),
+              const SizedBox(height: 5),
+              Text(
+                _gpsStatus ??
+                    (_liveWorkoutStarted
+                        ? 'Waiting for a GPS fix…'
+                        : 'GPS starts when you start a workout.'),
+                style: Theme.of(context).textTheme.bodySmall,
+              ),
+              Text(
+                _speechStatus ??
+                    (_speechAvailable
+                        ? 'Spoken HR-zone and kilometer split cues enabled.'
+                        : 'Voice cues will be checked when a workout starts.'),
+                style: Theme.of(context).textTheme.bodySmall,
+              ),
+              const SizedBox(height: 14),
+              HapticActionButton(
+                expanded: true,
+                label:
+                    _liveWorkoutStarted ? 'End workout' : 'Start live workout',
+                icon: _liveWorkoutStarted ? Icons.stop : Icons.play_arrow,
+                onPressed: _toggleLiveWorkout,
+              ),
+            ],
+          ),
+        ),
+        const SizedBox(height: 12),
+        TrendChart(
+          title: 'Live heart-rate trace',
+          series: [
+            TrendSeries(
+              label: 'bpm',
+              points: _spots(_liveHeartRateHistory),
+              color: AppTheme.crimson,
+            ),
+          ],
+          unit: 'bpm',
+          height: 170,
+        ),
+      ],
+    );
+  }
+
+  Widget _routePreview() => Container(
+        height: 180,
+        width: double.infinity,
+        decoration: BoxDecoration(
+          color: const Color(0xff0c121c),
+          borderRadius: BorderRadius.circular(16),
+          border: Border.all(color: AppTheme.border),
+        ),
+        clipBehavior: Clip.antiAlias,
+        child: _routePositions.isEmpty
+            ? const Column(
+                mainAxisAlignment: MainAxisAlignment.center,
+                children: [
+                  Icon(Icons.location_searching,
+                      size: 30, color: AppTheme.cyan),
+                  SizedBox(height: 8),
+                  Text('Waiting for GPS route'),
+                  SizedBox(height: 4),
+                  Text(
+                    'Allow location while using the app to track distance and pace.',
+                    textAlign: TextAlign.center,
+                    style: TextStyle(color: Color(0xff8994a6), fontSize: 12),
+                  ),
+                ],
+              )
+            : CustomPaint(
+                painter: _RoutePathPainter(
+                  positions: List<Position>.unmodifiable(_routePositions),
+                ),
+                child: Align(
+                  alignment: Alignment.topLeft,
+                  child: Padding(
+                    padding: const EdgeInsets.all(12),
+                    child: Text(
+                      '${_routePositions.length} GPS points',
+                      style: const TextStyle(
+                        color: Color(0xffaab4c4),
+                        fontSize: 11,
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+      );
+
+  Future<void> _toggleLiveWorkout() async {
+    if (_liveWorkoutStarted) {
+      setState(() {
+        _liveWorkoutStarted = false;
+        _gpsStatus = 'Workout ended.';
+      });
+      _workoutStopwatch.stop();
+      await _positionSubscription?.cancel();
+      _positionSubscription = null;
+      try {
+        await _tts.stop();
+      } catch (error) {
+        debugPrint('Could not stop workout voice cues: $error');
+      }
+      return;
+    }
+
+    _workoutStopwatch
+      ..reset()
+      ..start();
+    setState(() {
+      _liveWorkoutStarted = true;
+      _gpsStatus = 'Requesting location permission…';
+      _speechStatus = 'Checking speech support…';
+      _distanceMeters = 0;
+      _paceSecondsPerKm = null;
+      _announcedKilometer = 0;
+      _lastSpokenHrZone = null;
+      _lastPosition = null;
+      _routePositions.clear();
+      _liveHeartRateHistory.clear();
+    });
+    await Future.wait([_prepareVoiceCues(), _startGpsTracking()]);
+    final latest = _latestHr;
+    if (latest != null) _announceHeartRateZone(latest.bpm);
+  }
+
+  Future<void> _prepareVoiceCues() async {
+    try {
+      await _tts.setLanguage('en-US');
+      await _tts.setSpeechRate(0.48);
+      if (!mounted) return;
+      setState(() {
+        _speechAvailable = true;
+        _speechStatus = 'Spoken HR-zone and kilometer split cues enabled.';
+      });
+    } catch (error) {
+      if (!mounted) return;
+      setState(() {
+        _speechAvailable = false;
+        _speechStatus = 'Voice cues unavailable: $error';
+      });
+    }
+  }
+
+  Future<void> _startGpsTracking() async {
+    try {
+      if (!await Geolocator.isLocationServiceEnabled()) {
+        throw StateError('Location services are turned off.');
+      }
+      var permission = await Geolocator.checkPermission();
+      if (permission == LocationPermission.denied ||
+          permission == LocationPermission.unableToDetermine) {
+        permission = await Geolocator.requestPermission();
+      }
+      if (permission != LocationPermission.whileInUse &&
+          permission != LocationPermission.always) {
+        throw StateError('Location permission was denied.');
+      }
+      _positionSubscription = Geolocator.getPositionStream(
+        locationSettings: const LocationSettings(
+          accuracy: LocationAccuracy.best,
+          distanceFilter: 3,
+        ),
+      ).listen(
+        _handlePosition,
+        onError: (Object error, StackTrace stack) {
+          if (mounted) {
+            setState(() => _gpsStatus = 'GPS stream unavailable: $error');
+          }
+        },
+      );
+      if (mounted) {
+        setState(() => _gpsStatus = 'GPS active · acquiring route points…');
+      }
+    } catch (error) {
+      if (mounted) {
+        setState(() =>
+            _gpsStatus = 'GPS unavailable: $error. HR workout remains active.');
+      }
+    }
+  }
+
+  void _handlePosition(Position position) {
+    if (!_liveWorkoutStarted) return;
+    if (position.accuracy > 40) {
+      if (mounted) {
+        setState(() =>
+            _gpsStatus = 'Weak GPS fix · waiting for a more accurate reading.');
+      }
+      return;
+    }
+    final previous = _lastPosition;
+    if (previous != null) {
+      final segmentMeters = Geolocator.distanceBetween(
+        previous.latitude,
+        previous.longitude,
+        position.latitude,
+        position.longitude,
+      );
+      final elapsedSeconds =
+          position.timestamp.difference(previous.timestamp).inMilliseconds /
+              1000;
+      if (segmentMeters >= 0.5 && segmentMeters <= 200 && elapsedSeconds > 0) {
+        _distanceMeters += segmentMeters;
+        if (segmentMeters >= 2 && elapsedSeconds <= 60) {
+          _paceSecondsPerKm = elapsedSeconds * 1000 / segmentMeters;
+        }
+      }
+    }
+    _lastPosition = position;
+    _routePositions.add(position);
+    if (_routePositions.length > 2000) {
+      _routePositions.removeRange(0, 1000);
+    }
+    if (mounted) {
+      setState(() =>
+          _gpsStatus = 'GPS active · ${position.accuracy.round()} m accuracy');
+    }
+    _announceDistanceSplits();
+  }
+
+  void _announceHeartRateZone(int bpm) {
+    final zone = _hrZone(bpm);
+    if (zone == _lastSpokenHrZone) return;
+    _lastSpokenHrZone = zone;
+    unawaited(_speakCue('Heart rate zone $zone, ${_zoneLabel(zone)}.'));
+  }
+
+  void _announceDistanceSplits() {
+    final completedKilometers = (_distanceMeters / 1000).floor();
+    while (_announcedKilometer < completedKilometers) {
+      _announcedKilometer++;
+      final pace = _paceSecondsPerKm;
+      final splitMessage = pace == null
+          ? '$_announcedKilometer kilometer split.'
+          : '$_announcedKilometer kilometer split. Current pace ${_formatPace(pace)} per kilometer.';
+      unawaited(_speakCue(splitMessage));
+    }
+  }
+
+  Future<void> _speakCue(String cue) async {
+    if (!_speechAvailable) return;
+    try {
+      await _tts.speak(cue);
+    } catch (error) {
+      if (mounted) {
+        setState(() {
+          _speechAvailable = false;
+          _speechStatus = 'Voice cues unavailable: $error';
+        });
+      }
+    }
+  }
+
+  int _hrZone(int bpm) {
+    if (bpm < 114) return 1;
+    if (bpm < 133) return 2;
+    if (bpm < 152) return 3;
+    if (bpm < 171) return 4;
+    return 5;
+  }
+
+  String _zoneLabel(int zone) => switch (zone) {
+        1 => 'Recovery',
+        2 => 'Aerobic',
+        3 => 'Tempo',
+        4 => 'Threshold',
+        _ => 'Peak',
+      };
+
+  String _formatPace(double secondsPerKm) {
+    final seconds = secondsPerKm.round();
+    return '${seconds ~/ 60}:${(seconds % 60).toString().padLeft(2, '0')}';
+  }
+
+  String _formatDuration(Duration duration) {
+    final hours = duration.inHours;
+    final minutes = duration.inMinutes.remainder(60).toString().padLeft(2, '0');
+    final seconds = duration.inSeconds.remainder(60).toString().padLeft(2, '0');
+    return hours > 0 ? '$hours:$minutes:$seconds' : '$minutes:$seconds';
+  }
+
+  Widget _liveStat(String label, String value, Color color) => GlassCard(
+        padding: const EdgeInsets.all(12),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text(label,
+                style: Theme.of(context).textTheme.labelSmall?.copyWith(
+                      color: const Color(0xff8994a6),
+                    )),
+            const SizedBox(height: 5),
+            Text(value,
+                style: Theme.of(context).textTheme.titleLarge?.copyWith(
+                      color: color,
+                      fontWeight: FontWeight.w700,
+                    )),
+          ],
+        ),
+      );
+
+  Widget _coach(AppDatabase db) {
+    if (_coachPage == _CoachPage.overview) {
+      return ListView(
+        padding: const EdgeInsets.fromLTRB(16, 8, 16, 24),
+        children: [
+          Text(
+            'AI Coach',
+            style: Theme.of(context).textTheme.headlineSmall?.copyWith(
+                  fontWeight: FontWeight.w700,
+                ),
+          ),
+          const SizedBox(height: 10),
+          SizedBox(
+            height: 500,
+            child: ClipRRect(
+              borderRadius: BorderRadius.circular(20),
+              child: AiCoachPanel(database: db),
+            ),
+          ),
+          const SizedBox(height: 16),
+          Text('Your tools',
+              style: Theme.of(context).textTheme.titleLarge?.copyWith(
+                    fontWeight: FontWeight.w700,
+                  )),
+          const SizedBox(height: 8),
+          _coachToolCard(
+            icon: Icons.science_outlined,
+            title: 'Bloodwork & Supplements',
+            subtitle: 'Local lab records and 30-day comparisons',
+            color: AppTheme.violet,
+            onTap: () => setState(() => _coachPage = _CoachPage.vault),
+          ),
+          _coachToolCard(
+            icon: Icons.picture_as_pdf_outlined,
+            title: 'Doctor PDF Report',
+            subtitle: 'Generate and share a 30-day health summary',
+            color: AppTheme.cyan,
+            onTap: () => setState(() => _coachPage = _CoachPage.reports),
+          ),
+          _coachToolCard(
+            icon: Icons.auto_awesome,
+            title: 'IF/THEN Automations',
+            subtitle: 'Recovery rules, wake-up webhooks, and widgets',
+            color: AppTheme.amber,
+            onTap: () => setState(() => _coachPage = _CoachPage.automation),
+          ),
+          _coachToolCard(
+            icon: Icons.settings_outlined,
+            title: 'Settings',
+            subtitle: 'Strava, BLE broadcaster, CSV import, and backups',
+            color: AppTheme.emerald,
+            onTap: () => setState(() => _coachPage = _CoachPage.settings),
+          ),
+          _coachToolCard(
+            icon: Icons.nightlight_outlined,
+            title: 'Journal & metabolism',
+            subtitle: 'Daily habits, caffeine clearance, and meal timing',
+            color: AppTheme.amber,
+            onTap: () => setState(() => _coachPage = _CoachPage.journal),
+          ),
+          _coachToolCard(
+            icon: Icons.air,
+            title: 'Biofeedback Breathwork',
+            subtitle: '5.5 second inhale/exhale and HRV coherence',
+            color: AppTheme.cyan,
+            onTap: () => setState(() => _coachPage = _CoachPage.breathwork),
+          ),
+        ],
+      );
+    }
+
+    final title = switch (_coachPage) {
+      _CoachPage.journal => 'Journal & metabolism',
+      _CoachPage.vault => 'Bloodwork & Supplements',
+      _CoachPage.reports => 'Reports & encrypted backup',
+      _CoachPage.automation => 'IF/THEN Automations',
+      _CoachPage.settings => 'Settings',
+      _CoachPage.breathwork => 'Biofeedback Breathwork',
+      _CoachPage.overview => 'AI Coach',
+    };
+    final panel = switch (_coachPage) {
+      _CoachPage.journal => _journalPage(db),
+      _CoachPage.vault => LabVaultPanel(database: db),
+      _CoachPage.reports => ReportBackupPanel(database: db),
+      _CoachPage.automation => AutomationPanel(
+          engine: _automation,
+          currentRecovery: _latestRecoveryScore,
+          onApply: _applyAutomationOutcome,
+          onUpdateWidget: _publishCurrentWidgetScores,
+        ),
+      _CoachPage.settings => _settings(),
+      _CoachPage.breathwork => BiofeedbackPanel(
+          service: _biofeedback,
+          connected: _ble != null,
+          settings: _biofeedbackSettings,
+          onSettingsChanged: _updateBiofeedbackSettings,
+        ),
+      _CoachPage.overview => const SizedBox.shrink(),
+    };
+    return Column(
+      children: [
+        Padding(
+          padding: const EdgeInsets.fromLTRB(12, 0, 16, 4),
+          child: Row(
+            children: [
+              IconButton(
+                tooltip: 'Back to Coach',
+                onPressed: () =>
+                    setState(() => _coachPage = _CoachPage.overview),
+                icon: const Icon(Icons.arrow_back),
+              ),
+              Expanded(
+                child:
+                    Text(title, style: Theme.of(context).textTheme.titleLarge),
+              ),
+            ],
+          ),
+        ),
+        Expanded(child: panel),
+      ],
+    );
+  }
+
+  Widget _coachToolCard({
+    required IconData icon,
+    required String title,
+    required String subtitle,
+    required Color color,
+    required VoidCallback onTap,
+  }) =>
+      Padding(
+        padding: const EdgeInsets.only(bottom: 8),
+        child: GlassCard(
+          onTap: onTap,
+          padding: const EdgeInsets.all(14),
+          child: Row(
+            children: [
+              Icon(icon, color: color),
+              const SizedBox(width: 12),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(title, style: Theme.of(context).textTheme.titleMedium),
+                    const SizedBox(height: 3),
+                    Text(subtitle,
+                        style: Theme.of(context).textTheme.bodySmall),
+                  ],
+                ),
+              ),
+              const Icon(Icons.chevron_right, color: Color(0xff778195)),
+            ],
+          ),
+        ),
+      );
+
   Widget _alarm() {
     final recovery = _latestRecoveryScore;
     final greenReady = recovery != null && recovery >= _greenThreshold;
     return ListView(
-      padding: const EdgeInsets.all(16),
+      padding: const EdgeInsets.fromLTRB(16, 8, 16, 24),
       children: [
-        SegmentedButton<AlarmMode>(
-          segments: const [
-            ButtonSegment(
-                value: AlarmMode.exactTime, label: Text('Exact time')),
-            ButtonSegment(
-                value: AlarmMode.sleepGoal, label: Text('Sleep goal')),
-            ButtonSegment(
-                value: AlarmMode.inTheGreen, label: Text('In the Green')),
-          ],
-          selected: {_alarmMode},
-          onSelectionChanged: (selection) =>
-              setState(() => _alarmMode = selection.first),
+        GlassCard(
+          padding: const EdgeInsets.all(20),
+          child: Row(
+            children: [
+              const Icon(Icons.bedtime, color: AppTheme.violet, size: 32),
+              const SizedBox(width: 14),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      TimeOfDay.now().format(context),
+                      style: Theme.of(context).textTheme.displaySmall?.copyWith(
+                            fontWeight: FontWeight.w700,
+                            letterSpacing: -1,
+                          ),
+                    ),
+                    const SizedBox(height: 4),
+                    Text(
+                      'Next wake · ${TimeOfDay.fromDateTime(_plannedAlarm().toLocal()).format(context)}',
+                      style: Theme.of(context).textTheme.bodySmall,
+                    ),
+                  ],
+                ),
+              ),
+            ],
+          ),
         ),
         const SizedBox(height: 16),
+        SegmentPills<AlarmMode>(
+          options: const [
+            SegmentOption(AlarmMode.exactTime, 'Exact Time'),
+            SegmentOption(AlarmMode.sleepGoal, 'Sleep Goal'),
+            SegmentOption(AlarmMode.inTheGreen, 'In the Green'),
+          ],
+          selected: _alarmMode,
+          onSelected: (mode) {
+            setState(() => _alarmMode = mode);
+          },
+        ),
+        const SizedBox(height: 12),
         if (_alarmMode == AlarmMode.exactTime) ...[
-          ListTile(
-            contentPadding: EdgeInsets.zero,
-            title: const Text('Wake time'),
-            subtitle: const Text('Set the exact time on the connected strap.'),
-            trailing: TextButton(
-              onPressed: () => _pickTime((time) {
-                _alarmTime = time;
-              }),
-              child: Text(_alarmTime.format(context)),
+          GlassCard(
+            padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
+            child: ListTile(
+              contentPadding: EdgeInsets.zero,
+              title: const Text('Wake time'),
+              subtitle:
+                  const Text('Set an exact time on your connected strap.'),
+              trailing: TextButton(
+                onPressed: () => _pickTime((time) {
+                  _alarmTime = time;
+                }),
+                child: Text(_alarmTime.format(context)),
+              ),
             ),
           ),
         ] else if (_alarmMode == AlarmMode.sleepGoal) ...[
-          ListTile(
-            contentPadding: EdgeInsets.zero,
-            title: const Text('Bedtime'),
-            subtitle: const Text(
-                'Sleep goal is calculated from this planned bedtime.'),
-            trailing: TextButton(
-              onPressed: () => _pickTime((time) {
-                _bedtime = time;
-              }),
-              child: Text(_bedtime.format(context)),
+          GlassCard(
+            padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
+            child: Column(
+              children: [
+                ListTile(
+                  contentPadding: EdgeInsets.zero,
+                  title: const Text('Bedtime'),
+                  subtitle: const Text(
+                      'Set a bedtime and your target sleep duration.'),
+                  trailing: TextButton(
+                    onPressed: () => _pickTime((time) {
+                      _bedtime = time;
+                    }),
+                    child: Text(_bedtime.format(context)),
+                  ),
+                ),
+                Text(
+                    'Sleep goal · ${_sleepGoalHours.toStringAsFixed(1)} hours'),
+                Slider(
+                  min: 5,
+                  max: 10,
+                  divisions: 10,
+                  value: _sleepGoalHours,
+                  label: '${_sleepGoalHours.toStringAsFixed(1)} h',
+                  onChanged: (value) => setState(() => _sleepGoalHours = value),
+                ),
+              ],
             ),
-          ),
-          Text('Sleep goal · ${_sleepGoalHours.toStringAsFixed(1)} hours'),
-          Slider(
-            min: 5,
-            max: 10,
-            divisions: 10,
-            value: _sleepGoalHours,
-            label: '${_sleepGoalHours.toStringAsFixed(1)} h',
-            onChanged: (value) => setState(() => _sleepGoalHours = value),
           ),
         ] else ...[
-          ListTile(
-            contentPadding: EdgeInsets.zero,
-            title: const Text('Target wake time'),
-            subtitle: Text(
-              'Current recovery estimate: ${recovery == null ? 'unavailable' : '$recovery / 100'}',
+          GlassCard(
+            padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
+            child: Column(
+              children: [
+                ListTile(
+                  contentPadding: EdgeInsets.zero,
+                  title: const Text('Target wake time'),
+                  subtitle: Text(
+                    'Recovery estimate: ${recovery == null ? 'unavailable' : '$recovery / 100'}',
+                  ),
+                  trailing: TextButton(
+                    onPressed: () => _pickTime((time) {
+                      _alarmTime = time;
+                    }),
+                    child: Text(_alarmTime.format(context)),
+                  ),
+                ),
+                Text('Minimum recovery score · ${_greenThreshold.round()}'),
+                Slider(
+                  min: 40,
+                  max: 90,
+                  divisions: 10,
+                  value: _greenThreshold,
+                  label: _greenThreshold.round().toString(),
+                  onChanged: (value) => setState(() => _greenThreshold = value),
+                ),
+                _notice(
+                  greenReady
+                      ? 'Your local estimate meets the threshold. This schedules the selected target as an exact-time alarm.'
+                      : 'Adaptive wake depends on an estimate; the strap can only set an exact-time alarm.',
+                ),
+              ],
             ),
-            trailing: TextButton(
-              onPressed: () => _pickTime((time) {
-                _alarmTime = time;
-              }),
-              child: Text(_alarmTime.format(context)),
-            ),
-          ),
-          Text('Minimum recovery score · ${_greenThreshold.round()}'),
-          Slider(
-            min: 40,
-            max: 90,
-            divisions: 10,
-            value: _greenThreshold,
-            label: _greenThreshold.round().toString(),
-            onChanged: (value) => setState(() => _greenThreshold = value),
-          ),
-          _notice(
-            greenReady
-                ? 'Your local estimate meets the threshold. This schedules the selected target as an exact-time alarm.'
-                : 'No qualifying recovery estimate is available. The strap supports exact-time alarms; it cannot wake adaptively based on recovery.',
           ),
         ],
         const SizedBox(height: 12),
-        _metricCard('Planned alarm', _plannedAlarm().toLocal().toString()),
-        const SizedBox(height: 8),
-        FilledButton.icon(
+        GlassCard(
+          padding: const EdgeInsets.all(16),
+          child: Row(
+            children: [
+              const Icon(Icons.alarm, color: AppTheme.violet),
+              const SizedBox(width: 10),
+              const Expanded(child: Text('Planned alarm')),
+              Text(
+                TimeOfDay.fromDateTime(_plannedAlarm().toLocal())
+                    .format(context),
+                style: Theme.of(context).textTheme.titleMedium,
+              ),
+            ],
+          ),
+        ),
+        const SizedBox(height: 10),
+        HapticActionButton(
+          expanded: true,
+          label: 'Set strap alarm',
+          icon: Icons.alarm_add,
           onPressed: _ble == null ||
                   (_alarmMode == AlarmMode.inTheGreen && !greenReady)
               ? null
               : () => _run(_setAlarm),
-          icon: const Icon(Icons.alarm_add),
-          label: const Text('Set strap alarm'),
         ),
-        OutlinedButton.icon(
-          onPressed: _ble == null ? null : () => _run(_ble!.testHaptic),
-          icon: const Icon(Icons.vibration),
-          label: const Text('Test buzz'),
+        const SizedBox(height: 8),
+        GlassCard(
+          padding: const EdgeInsets.all(16),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text('Power nap', style: Theme.of(context).textTheme.titleMedium),
+              const SizedBox(height: 4),
+              const Text(
+                  'Schedule a wrist wake-up after a short rest or full cycle.'),
+              const SizedBox(height: 12),
+              Row(
+                children: [
+                  Expanded(
+                    child: HapticActionButton(
+                      expanded: true,
+                      label: '20 min',
+                      icon: Icons.bolt,
+                      onPressed: _ble == null
+                          ? null
+                          : () => _run(() => _setNapAlarm(20)),
+                    ),
+                  ),
+                  const SizedBox(width: 10),
+                  Expanded(
+                    child: OutlinedButton.icon(
+                      onPressed: _ble == null
+                          ? null
+                          : () {
+                              HapticFeedback.lightImpact();
+                              _run(() => _setNapAlarm(90));
+                            },
+                      icon: const Icon(Icons.bedtime),
+                      label: const Text('90 min'),
+                    ),
+                  ),
+                ],
+              ),
+              if (_selectedNapMinutes != null)
+                Padding(
+                  padding: const EdgeInsets.only(top: 8),
+                  child: Text('$_selectedNapMinutes-minute wake-up scheduled.'),
+                ),
+            ],
+          ),
         ),
-        TextButton(
-          onPressed: _ble == null ? null : () => _run(_disableAlarm),
-          child: const Text('Disable alarm'),
+        const SizedBox(height: 10),
+        GlassCard(
+          onTap: () => setState(() {
+            _tab = 4;
+            _coachPage = _CoachPage.breathwork;
+          }),
+          padding: const EdgeInsets.all(16),
+          child: const Row(
+            children: [
+              Icon(Icons.air, color: AppTheme.cyan),
+              SizedBox(width: 10),
+              Expanded(child: Text('Open Biofeedback Breathwork')),
+              Icon(Icons.chevron_right, color: Color(0xff778195)),
+            ],
+          ),
+        ),
+        const SizedBox(height: 14),
+        HapticActionButton(
+          expanded: true,
+          label: 'Test Wrist Buzz',
+          icon: Icons.vibration,
+          onPressed: _ble == null
+              ? null
+              : () => _run(() async {
+                    if (mounted) {
+                      setState(() => _lastFd4bResponse = null);
+                    }
+                    await _ble!.testHaptic();
+                    if (mounted) {
+                      setState(() => _status =
+                          'Test pattern sent; waiting for an FD4B response frame.');
+                    }
+                  }),
+        ),
+        const SizedBox(height: 4),
+        Text(
+          'Command status: ${_ble == null ? 'Connect a strap to test' : _status ?? 'Ready'}',
+          style: Theme.of(context).textTheme.bodySmall,
+        ),
+        const SizedBox(height: 8),
+        GlassCard(
+          padding: const EdgeInsets.all(14),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text('Strap confirmation',
+                  style: Theme.of(context).textTheme.titleSmall),
+              const SizedBox(height: 4),
+              Chip(
+                avatar: Icon(
+                  _lastFd4bResponse == null
+                      ? Icons.hourglass_top
+                      : _lastFd4bResponse!.acknowledged
+                          ? Icons.check_circle
+                          : Icons.error_outline,
+                  size: 18,
+                  color: _lastFd4bResponse == null
+                      ? AppTheme.amber
+                      : _lastFd4bResponse!.acknowledged
+                          ? AppTheme.emerald
+                          : AppTheme.crimson,
+                ),
+                label: Text(
+                  _lastFd4bResponse == null
+                      ? 'Awaiting Strap Confirmation'
+                      : _lastFd4bResponse!.acknowledged
+                          ? 'Confirmed by Strap'
+                          : 'Strap Rejected (Fallback Active)',
+                  style: const TextStyle(fontWeight: FontWeight.w700),
+                ),
+                side: BorderSide(
+                  color: _lastFd4bResponse == null
+                      ? AppTheme.amber.withAlpha(100)
+                      : _lastFd4bResponse!.acknowledged
+                          ? AppTheme.emerald.withAlpha(100)
+                          : AppTheme.crimson.withAlpha(100),
+                ),
+              ),
+              if (_lastFd4bResponse != null) ...[
+                const SizedBox(height: 4),
+                SelectableText(
+                  'opcode 0x${_lastFd4bResponse!.opcode.toRadixString(16).padLeft(2, '0').toUpperCase()} · '
+                  'status ${_lastFd4bResponse!.status == null ? 'missing' : '0x${_lastFd4bResponse!.status!.toRadixString(16).padLeft(2, '0').toUpperCase()}'}\n'
+                  '${_lastFd4bResponse!.rawHex}',
+                  style: Theme.of(context).textTheme.bodySmall,
+                ),
+              ],
+              const SizedBox(height: 4),
+              const Text(
+                'FD4B response type 0x24 is treated as ACK only when its first status byte is 0x01.',
+                style: TextStyle(color: Color(0xff8994a6), fontSize: 11),
+              ),
+            ],
+          ),
+        ),
+        Align(
+          alignment: Alignment.centerRight,
+          child: TextButton(
+            onPressed: _ble == null ? null : () => _run(_disableAlarm),
+            child: const Text('Disable alarm'),
+          ),
         ),
         if (_ble == null)
-          _notice(
-              'Connect your strap using the Bluetooth button to configure or test its haptic alarm.'),
+          const Text(
+            'Connect a strap from the status pill to configure alarms and wrist haptics.',
+            style: TextStyle(color: Color(0xff8994a6)),
+          ),
       ],
     );
+  }
+
+  Future<void> _setNapAlarm(int minutes) async {
+    final whenUtc = DateTime.now().toUtc().add(Duration(minutes: minutes));
+    await _automation.scheduleWakeUpAlarm(whenUtc);
+    try {
+      await _ble!.setAlarm(whenUtc);
+      _scheduleAlarmCheck(whenUtc);
+      if (mounted) setState(() => _selectedNapMinutes = minutes);
+    } catch (_) {
+      await _automation.cancelScheduledWakeUpAlarm();
+      rethrow;
+    }
   }
 
   int? _latestRecoveryScore;
@@ -1285,15 +3103,15 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
               _notice(
                 'Import recent Strava activities into this device, or export captured heart-rate samples as a .FIT upload to Strava.',
               ),
-              FilledButton.icon(
+              HapticActionButton(
+                label: 'Sync Strava activities to this device',
+                icon: Icons.download,
                 onPressed: _strava == null
                     ? null
                     : () => _run(() async {
                           await _strava!.importRecentActivities();
                           if (mounted) setState(() {});
                         }),
-                icon: const Icon(Icons.download),
-                label: const Text('Sync Strava activities to this device'),
               ),
               OutlinedButton.icon(
                 onPressed: _strava == null
@@ -1398,7 +3216,9 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
                     border: OutlineInputBorder(),
                   ),
                 ),
-                FilledButton(
+                HapticActionButton(
+                  label: 'Save journal entry',
+                  icon: Icons.check,
                   onPressed: () => _run(() async {
                     final value = _journal.text.trim();
                     if (value.isEmpty) {
@@ -1408,7 +3228,6 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
                     _journal.clear();
                     if (mounted) setState(() {});
                   }),
-                  child: const Text('Save journal entry'),
                 ),
                 const SizedBox(height: 16),
                 TextField(
@@ -1420,7 +3239,9 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
                     border: OutlineInputBorder(),
                   ),
                 ),
-                FilledButton.tonal(
+                HapticActionButton(
+                  label: 'Log caffeine',
+                  icon: Icons.coffee,
                   onPressed: () => _run(() async {
                     final amount = double.tryParse(_caffeine.text.trim());
                     if (amount == null || !amount.isFinite || amount <= 0) {
@@ -1431,7 +3252,6 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
                     _caffeine.clear();
                     if (mounted) setState(() {});
                   }),
-                  child: const Text('Log caffeine'),
                 ),
                 const SizedBox(height: 16),
                 Text(
@@ -1482,69 +3302,6 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
         ),
       );
 
-  Widget _more() => ListView(
-        padding: const EdgeInsets.all(16),
-        children: [
-          Text('More tools', style: Theme.of(context).textTheme.headlineSmall),
-          const SizedBox(height: 12),
-          Card(
-            child: ListTile(
-              leading: const Icon(Icons.self_improvement),
-              title: const Text('Biofeedback & haptic reset'),
-              subtitle: const Text(
-                'Resonant breathing, R-R coherence and optional nudges.',
-              ),
-              trailing: const Icon(Icons.chevron_right),
-              onTap: () => setState(() => _tab = 7),
-            ),
-          ),
-          Card(
-            child: ListTile(
-              leading: const Icon(Icons.science_outlined),
-              title: const Text('Bloodwork & supplement vault'),
-              subtitle: const Text(
-                'Local lab records and descriptive 30-day comparisons.',
-              ),
-              trailing: const Icon(Icons.chevron_right),
-              onTap: () => setState(() => _tab = 8),
-            ),
-          ),
-          Card(
-            child: ListTile(
-              leading: const Icon(Icons.chat_outlined),
-              title: const Text('AI Coach'),
-              subtitle: const Text(
-                'Ask training questions using a consented 14-day summary.',
-              ),
-              trailing: const Icon(Icons.chevron_right),
-              onTap: () => setState(() => _tab = 9),
-            ),
-          ),
-          Card(
-            child: ListTile(
-              leading: const Icon(Icons.picture_as_pdf_outlined),
-              title: const Text('Reports & encrypted backup'),
-              subtitle: const Text(
-                'Create a 30-day PDF, restore a password-protected backup, or share an encrypted challenge code.',
-              ),
-              trailing: const Icon(Icons.chevron_right),
-              onTap: () => setState(() => _tab = 10),
-            ),
-          ),
-          Card(
-            child: ListTile(
-              leading: const Icon(Icons.auto_awesome),
-              title: const Text('Automation & wake-up actions'),
-              subtitle: const Text(
-                'Configure local recovery rules, HTTPS webhooks, and Shortcuts.',
-              ),
-              trailing: const Icon(Icons.chevron_right),
-              onTap: () => setState(() => _tab = 11),
-            ),
-          ),
-        ],
-      );
-
   List<FlSpot> _caffeineCurve(List<Map<String, Object?>> logs) {
     if (logs.isEmpty) return const [];
     final now = DateTime.now().toUtc().millisecondsSinceEpoch;
@@ -1591,7 +3348,9 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
               labelText: 'Strava client secret (memory only)',
             ),
           ),
-          FilledButton(
+          HapticActionButton(
+            label: 'Connect Strava',
+            icon: Icons.link,
             onPressed: _strava == null
                 ? null
                 : () => _run(() async {
@@ -1602,7 +3361,6 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
                       );
                       _clientSecret.clear();
                     }),
-            child: const Text('Connect Strava'),
           ),
           const SizedBox(height: 16),
           Text('Health data', style: Theme.of(context).textTheme.titleLarge),
@@ -1668,7 +3426,26 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
               'Keys are stored in OS secure storage; chat sends a 14-day summary only after explicit consent.',
             ),
             trailing: const Icon(Icons.chevron_right),
-            onTap: () => setState(() => _tab = 9),
+            onTap: () => setState(() => _coachPage = _CoachPage.overview),
+          ),
+          ListTile(
+            contentPadding: EdgeInsets.zero,
+            leading: const Icon(Icons.bluetooth_searching),
+            title: const Text('BLE heart-rate broadcaster'),
+            subtitle:
+                const Text('Open Train → Strength to manage broadcasting.'),
+            trailing: const Icon(Icons.chevron_right),
+            onTap: () => setState(() {
+              _tab = 2;
+              _trainSection = _TrainSection.strength;
+            }),
+          ),
+          ListTile(
+            contentPadding: EdgeInsets.zero,
+            leading: const Icon(Icons.lock_outline),
+            title: const Text('Encrypted backup & PDF report'),
+            trailing: const Icon(Icons.chevron_right),
+            onTap: () => setState(() => _coachPage = _CoachPage.reports),
           ),
           const SizedBox(height: 16),
           Text('Import history', style: Theme.of(context).textTheme.titleLarge),
@@ -1682,14 +3459,15 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
               border: OutlineInputBorder(),
             ),
           ),
-          OutlinedButton(
+          HapticActionButton(
+            label: 'Import CSV rows locally',
+            icon: Icons.upload_file,
             onPressed: () => _run(() async {
               final count = await (await _db).importHistoricalCsv(_csv.text);
               if (mounted) {
                 setState(() => _status = 'Archived $count CSV rows locally');
               }
             }),
-            child: const Text('Import CSV rows locally'),
           ),
           _notice(
             'CSV content is archived locally; importing does not yet map provider-specific columns into charts.',
@@ -1699,8 +3477,10 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
         ],
       );
 
-  Widget _metricCard(String title, String value) => Card(
+  Widget _metricCard(String title, String value) => GlassCard(
+        padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
         child: ListTile(
+          contentPadding: EdgeInsets.zero,
           title: Text(title),
           trailing: Text(value, style: Theme.of(context).textTheme.titleMedium),
         ),
@@ -1756,4 +3536,75 @@ class _FitnessBalance {
   final List<FlSpot> ctl;
   final List<FlSpot> atl;
   final List<FlSpot> tsb;
+}
+
+class _RoutePathPainter extends CustomPainter {
+  const _RoutePathPainter({required this.positions});
+
+  final List<Position> positions;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    if (positions.isEmpty) return;
+    var minLatitude = positions.first.latitude;
+    var maxLatitude = minLatitude;
+    var minLongitude = positions.first.longitude;
+    var maxLongitude = minLongitude;
+    for (final position in positions.skip(1)) {
+      minLatitude = math.min(minLatitude, position.latitude);
+      maxLatitude = math.max(maxLatitude, position.latitude);
+      minLongitude = math.min(minLongitude, position.longitude);
+      maxLongitude = math.max(maxLongitude, position.longitude);
+    }
+
+    const padding = 22.0;
+    final latitudeRange = maxLatitude - minLatitude;
+    final longitudeRange = maxLongitude - minLongitude;
+    final usableWidth = math.max(1.0, size.width - padding * 2);
+    final usableHeight = math.max(1.0, size.height - padding * 2);
+    final scale = math.min(
+      usableWidth / (longitudeRange == 0 ? 1 : longitudeRange),
+      usableHeight / (latitudeRange == 0 ? 1 : latitudeRange),
+    );
+    final drawnWidth = longitudeRange * scale;
+    final drawnHeight = latitudeRange * scale;
+    final offsetX = (size.width - drawnWidth) / 2;
+    final offsetY = (size.height - drawnHeight) / 2;
+    final points = [
+      for (final position in positions)
+        Offset(
+          offsetX + (position.longitude - minLongitude) * scale,
+          size.height - offsetY - (position.latitude - minLatitude) * scale,
+        ),
+    ];
+
+    final path = Path()..moveTo(points.first.dx, points.first.dy);
+    for (final point in points.skip(1)) {
+      path.lineTo(point.dx, point.dy);
+    }
+    canvas.drawPath(
+      path,
+      Paint()
+        ..color = AppTheme.cyan.withAlpha(55)
+        ..style = PaintingStyle.stroke
+        ..strokeWidth = 8
+        ..strokeCap = StrokeCap.round
+        ..strokeJoin = StrokeJoin.round,
+    );
+    canvas.drawPath(
+      path,
+      Paint()
+        ..color = AppTheme.cyan
+        ..style = PaintingStyle.stroke
+        ..strokeWidth = 3
+        ..strokeCap = StrokeCap.round
+        ..strokeJoin = StrokeJoin.round,
+    );
+    canvas.drawCircle(points.first, 5, Paint()..color = AppTheme.emerald);
+    canvas.drawCircle(points.last, 5, Paint()..color = AppTheme.crimson);
+  }
+
+  @override
+  bool shouldRepaint(covariant _RoutePathPainter oldDelegate) =>
+      oldDelegate.positions != positions;
 }

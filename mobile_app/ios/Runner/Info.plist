@@ -28,6 +28,8 @@
     <string>Connect to your WHOOP strap to collect health data you choose to store locally.</string>
     <key>NSBluetoothPeripheralUsageDescription</key>
     <string>Connect to your WHOOP strap to collect health data you choose to store locally.</string>
+    <key>NSLocationWhenInUseUsageDescription</key>
+    <string>Record your route, distance, and pace during a live workout while the app is in use.</string>
     <key>NSHealthShareUsageDescription</key>
     <string>Read selected health and workout data to show it alongside your locally captured WHOOP data.</string>
     <key>NSHealthUpdateUsageDescription</key>

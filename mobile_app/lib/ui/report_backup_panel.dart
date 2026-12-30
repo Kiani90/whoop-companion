@@ -9,6 +9,7 @@ import 'package:share_plus/share_plus.dart';
 
 import '../integrations/report_and_backup.dart';
 import '../storage/app_database.dart';
+import 'widgets/premium_components.dart';
 
 class ReportBackupPanel extends StatefulWidget {
   const ReportBackupPanel({required this.database, super.key});
@@ -154,10 +155,10 @@ class _ReportBackupPanelState extends State<ReportBackupPanel> {
             'Health reports and backups contain sensitive information. Review recipients before sharing and keep your backup password safe.',
           ),
           const SizedBox(height: 12),
-          FilledButton.icon(
+          HapticActionButton(
+            label: 'Generate and share 30-day PDF report',
+            icon: Icons.picture_as_pdf,
             onPressed: _working ? null : _shareReport,
-            icon: const Icon(Icons.picture_as_pdf),
-            label: const Text('Generate and share 30-day PDF report'),
           ),
           const Divider(height: 32),
           Text('Password-encrypted local database',
@@ -169,9 +170,10 @@ class _ReportBackupPanelState extends State<ReportBackupPanel> {
               labelText: 'Backup password (10+ characters)',
             ),
           ),
-          FilledButton.tonal(
+          HapticActionButton(
+            label: 'Export and share .whoopbackup',
+            icon: Icons.lock_outline,
             onPressed: _working ? null : _shareBackup,
-            child: const Text('Export and share .whoopbackup'),
           ),
           OutlinedButton(
             onPressed: _working ? null : _importBackup,
@@ -210,9 +212,10 @@ class _ReportBackupPanelState extends State<ReportBackupPanel> {
               labelText: 'Challenge password (10+ characters)',
             ),
           ),
-          FilledButton.tonal(
+          HapticActionButton(
+            label: 'Create encrypted summary code',
+            icon: Icons.verified_user_outlined,
             onPressed: _working ? null : _createChallengeCode,
-            child: const Text('Create encrypted summary code'),
           ),
           TextField(
             controller: _challengeCode,

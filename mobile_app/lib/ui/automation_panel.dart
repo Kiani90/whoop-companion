@@ -2,6 +2,7 @@
 import 'package:flutter/material.dart';
 
 import '../integrations/automation_engine.dart';
+import 'widgets/premium_components.dart';
 
 class AutomationPanel extends StatefulWidget {
   const AutomationPanel({
@@ -185,9 +186,10 @@ class _AutomationPanelState extends State<AutomationPanel> {
             value: _setSleepGoal,
             onChanged: (value) => setState(() => _setSleepGoal = value),
           ),
-          FilledButton.tonal(
+          HapticActionButton(
+            label: 'Save recovery rule',
+            icon: Icons.save_outlined,
             onPressed: _loading ? null : _saveRule,
-            child: const Text('Save recovery rule'),
           ),
           OutlinedButton(
             onPressed: _loading ? null : _evaluate,
@@ -215,9 +217,10 @@ class _AutomationPanelState extends State<AutomationPanel> {
           const Text(
             'Actions run once when the scheduled time is detected or the connected strap reports a double-tap dismissal. Background timers may be deferred by the mobile OS and are checked again when the app resumes.',
           ),
-          FilledButton.tonal(
+          HapticActionButton(
+            label: 'Save wake-up actions',
+            icon: Icons.save_outlined,
             onPressed: _saveWakeUpActions,
-            child: const Text('Save wake-up actions'),
           ),
           OutlinedButton(
             onPressed: _testWakeUpActions,

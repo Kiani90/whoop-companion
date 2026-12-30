@@ -9,6 +9,7 @@ import '../ble/hr_broadcaster.dart';
 import '../ble/whoop_ble_service.dart';
 import '../integrations/strava_service.dart';
 import '../storage/app_database.dart';
+import 'widgets/premium_components.dart';
 
 class AdvancedPerformancePanel extends StatefulWidget {
   const AdvancedPerformancePanel({
@@ -326,11 +327,12 @@ class _AdvancedPerformancePanelState extends State<AdvancedPerformancePanel> {
                     'Aligns Strava time, GPS pace, and elevation with stored 1-second WHOOP HR. VO₂ max is estimated for runs; cycling GPS alone is insufficient for a valid VO₂ estimate.',
                   ),
                   const SizedBox(height: 8),
-                  FilledButton.tonal(
+                  HapticActionButton(
+                    label: 'Analyze latest Strava run or ride',
+                    icon: Icons.insights,
                     onPressed: _working || widget.strava == null
                         ? null
                         : _analyzeLatestOutdoorActivity,
-                    child: const Text('Analyze latest Strava run or ride'),
                   ),
                   if (_outdoorPerformance != null) ...[
                     Text(_analyzedActivity ?? 'Strava activity'),
@@ -403,9 +405,10 @@ class _AdvancedPerformancePanelState extends State<AdvancedPerformancePanel> {
                 ],
               ),
               const SizedBox(height: 8),
-              FilledButton.tonal(
+              HapticActionButton(
+                label: 'Log set with recent strap movement',
+                icon: Icons.fitness_center,
                 onPressed: _working ? null : _logStrengthSet,
-                child: const Text('Log set with recent strap movement'),
               ),
               const SizedBox(height: 8),
               FutureBuilder<List<Map<String, Object?>>>(

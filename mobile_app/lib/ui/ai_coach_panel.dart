@@ -1,8 +1,10 @@
 // ignore: deprecated_member_use
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 
 import '../integrations/ai_coach_service.dart';
 import '../storage/app_database.dart';
+import 'widgets/premium_components.dart';
 
 class AiCoachPanel extends StatefulWidget {
   const AiCoachPanel({required this.database, super.key});
@@ -128,76 +130,131 @@ class _AiCoachPanelState extends State<AiCoachPanel> {
     });
   }
 
+  void _useQuickPrompt(String prompt) {
+    HapticFeedback.lightImpact();
+    _question.text = prompt;
+    if (_keyConfigured && _consentToSendHealthSummary) {
+      _send();
+    } else {
+      setState(() {
+        _status = 'Configure a provider key and consent before sending.';
+      });
+    }
+  }
+
   @override
   Widget build(BuildContext context) => Column(
         children: [
           Padding(
-            padding: const EdgeInsets.all(16),
+            padding: const EdgeInsets.fromLTRB(14, 12, 14, 4),
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                Text('AI Coach · bring your own key',
-                    style: Theme.of(context).textTheme.headlineSmall),
+                Text('AI Coach',
+                    style: Theme.of(context).textTheme.titleLarge?.copyWith(
+                          fontWeight: FontWeight.w700,
+                        )),
+                const SizedBox(height: 3),
                 const Text(
-                  'A compact 14-day summary of recovery, HRV, estimated RHR, sleep stages, strain, recent bloodwork, and journal habits is sent to the provider only when you submit a question. API keys stay in OS secure storage.',
+                  'A 14-day health summary is shared only after consent and when you send a question.',
+                  maxLines: 2,
+                  overflow: TextOverflow.ellipsis,
                 ),
-                DropdownButtonFormField<AiCoachProvider>(
-                  initialValue: _provider,
-                  decoration: const InputDecoration(labelText: 'AI provider'),
-                  items: [
-                    for (final provider in AiCoachProvider.values)
-                      DropdownMenuItem(
-                        value: provider,
-                        child: Text(provider.label),
+                if (_turns.isEmpty) ...[
+                  const SizedBox(height: 8),
+                  Wrap(
+                    spacing: 6,
+                    runSpacing: 4,
+                    children: [
+                      ActionChip(
+                        label: const Text('How should I train today?'),
+                        onPressed: () =>
+                            _useQuickPrompt('How should I train today?'),
                       ),
-                  ],
-                  onChanged: _working
-                      ? null
-                      : (provider) {
-                          if (provider == null) return;
-                          setState(() {
-                            _provider = provider;
-                            _keyConfigured = false;
-                          });
-                          _refreshKeyStatus();
-                        },
-                ),
-                TextField(
-                  controller: _key,
-                  obscureText: true,
-                  autocorrect: false,
-                  decoration: InputDecoration(
-                    labelText: '${_provider.label} API key',
-                    helperText: _keyConfigured
-                        ? 'A key is configured; it is never displayed.'
-                        : 'Paste your own API key. Provider usage may incur charges.',
-                  ),
-                ),
-                Row(
-                  children: [
-                    Expanded(
-                      child: FilledButton.tonal(
-                        onPressed: _working ? null : _saveKey,
-                        child: const Text('Save key securely'),
+                      ActionChip(
+                        label: const Text('Why is my HRV low?'),
+                        onPressed: () => _useQuickPrompt('Why is my HRV low?'),
                       ),
-                    ),
-                    IconButton(
-                      tooltip: 'Delete saved key',
-                      onPressed:
-                          _working || !_keyConfigured ? null : _deleteKey,
-                      icon: const Icon(Icons.delete_outline),
-                    ),
-                  ],
-                ),
-                CheckboxListTile(
-                  contentPadding: EdgeInsets.zero,
-                  title: const Text('Send my health summary with questions'),
-                  subtitle: const Text(
-                    'Your selected AI provider receives the summary and chat text over HTTPS. Do not include identifying details.',
+                    ],
                   ),
-                  value: _consentToSendHealthSummary,
-                  onChanged: (value) => setState(
-                    () => _consentToSendHealthSummary = value ?? false,
+                ],
+                Theme(
+                  data: Theme.of(context).copyWith(
+                    dividerColor: Colors.transparent,
+                    visualDensity: VisualDensity.compact,
+                  ),
+                  child: ExpansionTile(
+                    tilePadding: EdgeInsets.zero,
+                    childrenPadding: const EdgeInsets.only(bottom: 8),
+                    title: Text(
+                      'Provider & privacy settings',
+                      style: Theme.of(context).textTheme.labelLarge,
+                    ),
+                    children: [
+                      DropdownButtonFormField<AiCoachProvider>(
+                        initialValue: _provider,
+                        decoration:
+                            const InputDecoration(labelText: 'AI provider'),
+                        items: [
+                          for (final provider in AiCoachProvider.values)
+                            DropdownMenuItem(
+                              value: provider,
+                              child: Text(provider.label),
+                            ),
+                        ],
+                        onChanged: _working
+                            ? null
+                            : (provider) {
+                                if (provider == null) return;
+                                setState(() {
+                                  _provider = provider;
+                                  _keyConfigured = false;
+                                });
+                                _refreshKeyStatus();
+                              },
+                      ),
+                      const SizedBox(height: 8),
+                      TextField(
+                        controller: _key,
+                        obscureText: true,
+                        autocorrect: false,
+                        decoration: InputDecoration(
+                          labelText: '${_provider.label} API key',
+                          helperText: _keyConfigured
+                              ? 'A key is configured; it is never displayed.'
+                              : 'Use your own key; provider usage may incur charges.',
+                        ),
+                      ),
+                      Row(
+                        children: [
+                          Expanded(
+                            child: HapticActionButton(
+                              label: 'Save key securely',
+                              icon: Icons.key,
+                              onPressed: _working ? null : _saveKey,
+                            ),
+                          ),
+                          IconButton(
+                            tooltip: 'Delete saved key',
+                            onPressed:
+                                _working || !_keyConfigured ? null : _deleteKey,
+                            icon: const Icon(Icons.delete_outline),
+                          ),
+                        ],
+                      ),
+                      CheckboxListTile(
+                        contentPadding: EdgeInsets.zero,
+                        title:
+                            const Text('Send my health summary with questions'),
+                        subtitle: const Text(
+                          'The selected provider receives your summary and chat over HTTPS.',
+                        ),
+                        value: _consentToSendHealthSummary,
+                        onChanged: (value) => setState(
+                          () => _consentToSendHealthSummary = value ?? false,
+                        ),
+                      ),
+                    ],
                   ),
                 ),
               ],
@@ -207,7 +264,7 @@ class _AiCoachPanelState extends State<AiCoachPanel> {
           Expanded(
             child: _turns.isEmpty
                 ? const Center(
-                    child: Text('Ask about your recent training and recovery.'),
+                    child: Text('Your chat will appear here.'),
                   )
                 : ListView.builder(
                     controller: _scrollController,

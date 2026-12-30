@@ -2,6 +2,7 @@
 import 'package:flutter/material.dart';
 
 import '../storage/app_database.dart';
+import 'widgets/premium_components.dart';
 import '../storage/lab_vault.dart';
 
 class LabVaultPanel extends StatefulWidget {
@@ -145,10 +146,10 @@ class _LabVaultPanelState extends State<LabVaultPanel> {
             controller: _note,
             decoration: const InputDecoration(labelText: 'Optional note'),
           ),
-          FilledButton.icon(
+          HapticActionButton(
+            label: 'Save lab result',
+            icon: Icons.add_chart,
             onPressed: _recordBiomarker,
-            icon: const Icon(Icons.add_chart),
-            label: const Text('Save lab result'),
           ),
           const Divider(height: 32),
           Text('Supplement stack',
@@ -166,9 +167,10 @@ class _LabVaultPanelState extends State<LabVaultPanel> {
               hintText: 'For example: 1 capsule, daily',
             ),
           ),
-          FilledButton.tonal(
+          HapticActionButton(
+            label: 'Record stack start',
+            icon: Icons.medication_outlined,
             onPressed: _recordStack,
-            child: const Text('Record stack start'),
           ),
           if (_status != null) SelectableText(_status!),
           const Divider(height: 32),

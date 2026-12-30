@@ -2,6 +2,7 @@
 import 'package:flutter/material.dart';
 
 import 'ui/app_shell.dart';
+import 'ui/theme/app_theme.dart';
 
 void main() {
   WidgetsFlutterBinding.ensureInitialized();
@@ -13,21 +14,9 @@ class WhoopCompanionApp extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) => MaterialApp(
-        title: 'WHOOP Companion',
+        title: 'OpenStrap Pulse Companion',
         debugShowCheckedModeBanner: false,
-        theme: ThemeData(
-          brightness: Brightness.dark,
-          colorScheme: ColorScheme.fromSeed(
-            seedColor: const Color(0xff9bf26b),
-            brightness: Brightness.dark,
-          ),
-          scaffoldBackgroundColor: const Color(0xff101311),
-          cardTheme: const CardThemeData(
-            color: Color(0xff1a201c),
-            margin: EdgeInsets.zero,
-          ),
-          useMaterial3: true,
-        ),
+        theme: AppTheme.dark,
         home: const AppShell(),
       );
 }

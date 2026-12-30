@@ -9,8 +9,9 @@ services only.
 
 - Local heart-rate, R-R interval, movement, sleep, and workout views with
   interactive trends and wellness estimates.
-- Bluetooth heart-rate broadcasting, haptic alarm controls, breathing
-  exercises, and configurable recovery reminders.
+- Foreground GPS route, distance, pace, and spoken HR-zone/split cues during
+  workouts, alongside Bluetooth heart-rate broadcasting, haptic alarms,
+  breathing exercises, and configurable recovery reminders.
 - Optional Strava and HealthKit/Health Connect integrations, activity import
   and export, and a local daily journal.
 - Performance, autonomic, metabolic, bloodwork, and cycle-phase tools. These
@@ -24,6 +25,8 @@ Wake-up webhooks and Shortcuts are attempted once when the scheduled time is
 detected or when the strap reports alarm dismissal. Mobile operating systems
 may suspend app timers in the background; a missed deadline is checked when
 the app resumes, but execution is not guaranteed while the app is terminated.
+Live workout location access is requested only when starting GPS tracking and
+is limited to use while the app is active.
 
 ## Local development
 
@@ -47,6 +50,13 @@ python -m pytest
 The checked-in BLE test data is synthetic and contains no device addresses or
 personal biometric history. Live capture output is written under `captures/`
 and is excluded from version control.
+
+For an authorized, interactive FD4B command diagnostic, run
+`python -m scripts.probe_haptic_alarm`. It subscribes to response/event/data
+channels, sends the session hello, and requires a typed confirmation for each
+clock, haptic, or alarm command. It does not sweep opcodes automatically, and
+the known history-trim acknowledgment is blocked. A real strap response is
+required before changing production opcode definitions.
 
 ## iOS build and sideloading
 

@@ -2,6 +2,8 @@ import 'package:fl_chart/fl_chart.dart';
 // ignore: deprecated_member_use
 import 'package:flutter/material.dart';
 
+import 'widgets/premium_components.dart';
+
 class ProgressRing extends StatelessWidget {
   const ProgressRing({
     required this.label,
@@ -9,6 +11,7 @@ class ProgressRing extends StatelessWidget {
     required this.detail,
     required this.color,
     this.maxValue = 100,
+    this.glow = false,
     super.key,
   });
 
@@ -17,36 +20,35 @@ class ProgressRing extends StatelessWidget {
   final double maxValue;
   final String detail;
   final Color color;
+  final bool glow;
 
   @override
   Widget build(BuildContext context) {
     final center = value == null ? '—' : value!.round().toString();
-    return Card(
-      child: Padding(
-        padding: const EdgeInsets.all(12),
-        child: Column(
-          children: [
-            Text(label, style: Theme.of(context).textTheme.titleSmall),
-            SizedBox(
-              height: 96,
-              width: 96,
-              child: _RingChart(value: value, maxValue: maxValue, color: color),
+    return GlassCard(
+      glowColor: glow ? color : null,
+      padding: const EdgeInsets.all(12),
+      child: Column(
+        children: [
+          Text(label, style: Theme.of(context).textTheme.titleSmall),
+          SizedBox(
+            height: 96,
+            width: 96,
+            child: _RingChart(value: value, maxValue: maxValue, color: color),
+          ),
+          Transform.translate(
+            offset: const Offset(0, -72),
+            child: Text(center, style: Theme.of(context).textTheme.titleLarge),
+          ),
+          Transform.translate(
+            offset: const Offset(0, -62),
+            child: Text(
+              detail,
+              textAlign: TextAlign.center,
+              style: Theme.of(context).textTheme.bodySmall,
             ),
-            Transform.translate(
-              offset: const Offset(0, -72),
-              child:
-                  Text(center, style: Theme.of(context).textTheme.titleLarge),
-            ),
-            Transform.translate(
-              offset: const Offset(0, -62),
-              child: Text(
-                detail,
-                textAlign: TextAlign.center,
-                style: Theme.of(context).textTheme.bodySmall,
-              ),
-            ),
-          ],
-        ),
+          ),
+        ],
       ),
     );
   }

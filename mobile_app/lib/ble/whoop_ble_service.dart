@@ -17,6 +17,33 @@ class HeartRateSample {
   final List<int> rrIntervalsMs;
 }
 
+class Fd4bCommandResponse {
+  const Fd4bCommandResponse({
+    required this.opcode,
+    required this.status,
+    required this.rawHex,
+  });
+
+  factory Fd4bCommandResponse.fromFrame(Fd4bFrame frame) {
+    if (frame.packetType != packetCommandResponse) {
+      throw ArgumentError('Expected an FD4B command response frame');
+    }
+    return Fd4bCommandResponse(
+      opcode: frame.opcode,
+      status: frame.payload.isEmpty ? null : frame.payload.first,
+      rawHex: frame.raw
+          .map((byte) => byte.toRadixString(16).padLeft(2, '0'))
+          .join(' '),
+    );
+  }
+
+  final int opcode;
+  final int? status;
+  final String rawHex;
+
+  bool get acknowledged => status == 0x01;
+}
+
 class WhoopBleService {
   WhoopBleService(this._database);
   final AppDatabase _database;
@@ -24,6 +51,7 @@ class WhoopBleService {
   final _doubleTaps = StreamController<DateTime>.broadcast();
   final _alarmFirings = StreamController<DateTime>.broadcast();
   final _battery = StreamController<int>.broadcast();
+  final _commandResponses = StreamController<Fd4bCommandResponse>.broadcast();
   final _subscriptions = <StreamSubscription<List<int>>>[];
   final _reassemblers = <String, Fd4bReassembler>{};
   final _pendingRecords = <HistoricalRecord>[];
@@ -39,6 +67,7 @@ class WhoopBleService {
   Stream<DateTime> get doubleTaps => _doubleTaps.stream;
   Stream<DateTime> get alarmFirings => _alarmFirings.stream;
   Stream<int> get batteryPercent => _battery.stream;
+  Stream<Fd4bCommandResponse> get commandResponses => _commandResponses.stream;
   bool get alarmArmed => _alarmArmed;
   DateTime? get scheduledAlarmAt => _scheduledAlarmAt;
 
@@ -145,7 +174,8 @@ class WhoopBleService {
     }
     final parser = _reassemblers.putIfAbsent(uuid, Fd4bReassembler.new);
     for (final raw in parser.add(value)) {
-      unawaited(_handleFrame(raw).catchError((Object error, StackTrace stack) {
+      unawaited(
+          _handleFrame(raw, uuid).catchError((Object error, StackTrace stack) {
         debugPrint(
             'FD4B frame processing failed; no trim acknowledgment sent: $error');
       }));
@@ -171,13 +201,16 @@ class WhoopBleService {
     return HeartRateSample(DateTime.now().toUtc(), bpm, rr);
   }
 
-  Future<void> _handleFrame(Uint8List raw) async {
+  Future<void> _handleFrame(Uint8List raw, String sourceUuid) async {
     final frame = Fd4bFrame.parse(raw);
     if (!frame.checksumsValid) {
       debugPrint('Dropped FD4B frame with invalid CRC');
       return;
     }
-    if (frame.packetType == packetHistoricalData) {
+    if (sourceUuid == fd4bCommandResponseUuid &&
+        frame.packetType == packetCommandResponse) {
+      _commandResponses.add(Fd4bCommandResponse.fromFrame(frame));
+    } else if (frame.packetType == packetHistoricalData) {
       _pendingRecords.add(decodeHistoricalRecord(frame));
     } else if (frame.packetType == packetMetadata &&
         frame.opcode == historyEnd) {
@@ -289,5 +322,6 @@ class WhoopBleService {
     await _doubleTaps.close();
     await _alarmFirings.close();
     await _battery.close();
+    await _commandResponses.close();
   }
 }
