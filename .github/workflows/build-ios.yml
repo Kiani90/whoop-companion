@@ -44,6 +44,16 @@ jobs:
         working-directory: mobile_app
         run: flutter build ios --release --no-codesign
 
+      - name: Verify built app bundle identifier
+        working-directory: mobile_app
+        run: |
+          info_plist=build/ios/iphoneos/Runner.app/Info.plist
+          plutil -p "$info_plist"
+          bundle_id=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$info_plist")
+          test -n "$bundle_id"
+          test "$bundle_id" != '$(PRODUCT_BUNDLE_IDENTIFIER)'
+          echo "Verified built app bundle identifier: $bundle_id"
+
       - name: Package IPA
         working-directory: mobile_app
         run: |
