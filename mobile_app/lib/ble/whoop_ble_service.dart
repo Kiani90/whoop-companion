@@ -1,0 +1,293 @@
+import 'dart:async';
+
+import 'package:flutter/foundation.dart';
+import 'package:flutter_blue_plus/flutter_blue_plus.dart';
+
+import '../protocol/whoop_fd4b.dart';
+import '../storage/app_database.dart';
+
+const _heartRateUuid = '00002a37-0000-1000-8000-00805f9b34fb';
+const _batteryUuid = '00002a19-0000-1000-8000-00805f9b34fb';
+const _fd4bDiagnosticUuid = 'fd4b0007-cce1-4033-93ce-002d5875f58a';
+
+class HeartRateSample {
+  const HeartRateSample(this.at, this.bpm, this.rrIntervalsMs);
+  final DateTime at;
+  final int bpm;
+  final List<int> rrIntervalsMs;
+}
+
+class WhoopBleService {
+  WhoopBleService(this._database);
+  final AppDatabase _database;
+  final _heartRates = StreamController<HeartRateSample>.broadcast();
+  final _doubleTaps = StreamController<DateTime>.broadcast();
+  final _alarmFirings = StreamController<DateTime>.broadcast();
+  final _battery = StreamController<int>.broadcast();
+  final _subscriptions = <StreamSubscription<List<int>>>[];
+  final _reassemblers = <String, Fd4bReassembler>{};
+  final _pendingRecords = <HistoricalRecord>[];
+  BluetoothDevice? _device;
+  BluetoothCharacteristic? _commandCharacteristic;
+  Timer? _alarmTimer;
+  DateTime? _scheduledAlarmAt;
+  bool _alarmDeadlineReported = false;
+  bool _alarmArmed = false;
+  bool _disposed = false;
+
+  Stream<HeartRateSample> get heartRates => _heartRates.stream;
+  Stream<DateTime> get doubleTaps => _doubleTaps.stream;
+  Stream<DateTime> get alarmFirings => _alarmFirings.stream;
+  Stream<int> get batteryPercent => _battery.stream;
+  bool get alarmArmed => _alarmArmed;
+  DateTime? get scheduledAlarmAt => _scheduledAlarmAt;
+
+  Future<BluetoothDevice> scanAndConnect(
+      {Duration timeout = const Duration(seconds: 20)}) async {
+    await FlutterBluePlus.startScan(
+      withServices: [Guid(fd4bServiceUuid)],
+      timeout: timeout,
+    );
+    final results = await FlutterBluePlus.scanResults
+        .firstWhere(
+          (items) => items.any((item) => item.advertisementData.serviceUuids
+              .any((uuid) => uuid.str128.toLowerCase() == fd4bServiceUuid)),
+        )
+        .timeout(timeout);
+    final device = results
+        .firstWhere((item) => item.advertisementData.serviceUuids
+            .any((uuid) => uuid.str128.toLowerCase() == fd4bServiceUuid))
+        .device;
+    await FlutterBluePlus.stopScan();
+    await device.connect(
+        timeout: const Duration(seconds: 15), autoConnect: false);
+    _device = device;
+    try {
+      await device.createBond();
+    } catch (error) {
+      debugPrint('WHOOP bonding was unavailable or declined: $error');
+    }
+    await _discoverAndSubscribe(device);
+    return device;
+  }
+
+  Future<void> _discoverAndSubscribe(BluetoothDevice device) async {
+    final services = await device.discoverServices();
+    BluetoothCharacteristic? command;
+    for (final service in services) {
+      for (final characteristic in service.characteristics) {
+        final uuid = characteristic.uuid.str128.toLowerCase();
+        if (uuid == fd4bWriteUuid) command = characteristic;
+        if (uuid == _heartRateUuid ||
+            uuid == _batteryUuid ||
+            uuid == fd4bCommandResponseUuid ||
+            uuid == fd4bEventUuid ||
+            uuid == fd4bDataUuid ||
+            uuid == _fd4bDiagnosticUuid) {
+          if (!characteristic.properties.notify &&
+              !characteristic.properties.indicate) {
+            continue;
+          }
+          try {
+            await characteristic.setNotifyValue(true);
+            _subscriptions.add(characteristic.onValueReceived.listen(
+              (value) => _onNotification(uuid, value),
+              onError: (Object error, StackTrace stack) =>
+                  debugPrint('Notification stream error for $uuid: $error'),
+            ));
+          } catch (error) {
+            debugPrint('Could not subscribe to $uuid; continuing: $error');
+          }
+        }
+      }
+    }
+    if (command == null ||
+        (!command.properties.write &&
+            !command.properties.writeWithoutResponse)) {
+      throw StateError('WHOOP fd4b0002 writable characteristic was not found');
+    }
+    _commandCharacteristic = command;
+    await _send(buildGetHelloHarvard());
+    await _send(buildToggleRealtimeHr(true));
+  }
+
+  void _onNotification(String uuid, List<int> value) {
+    if (uuid == _heartRateUuid) {
+      final sample = _decodeHeartRate(value);
+      if (sample != null) {
+        _heartRates.add(sample);
+        final deviceId = _device?.remoteId.str;
+        if (deviceId != null) {
+          unawaited(_database
+              .appendRealtimeHeartRate(
+            deviceId: deviceId,
+            at: sample.at,
+            bpm: sample.bpm,
+            rrIntervalsMs: sample.rrIntervalsMs,
+            rawMeasurement: value,
+          )
+              .catchError((Object error, StackTrace stack) {
+            debugPrint('Could not persist live heart-rate sample: $error');
+          }));
+        }
+      }
+      return;
+    }
+    if (uuid == _batteryUuid && value.isNotEmpty) {
+      _battery.add(value.first.clamp(0, 100).toInt());
+      return;
+    }
+    if (uuid != fd4bCommandResponseUuid &&
+        uuid != fd4bEventUuid &&
+        uuid != fd4bDataUuid &&
+        uuid != _fd4bDiagnosticUuid) {
+      return;
+    }
+    final parser = _reassemblers.putIfAbsent(uuid, Fd4bReassembler.new);
+    for (final raw in parser.add(value)) {
+      unawaited(_handleFrame(raw).catchError((Object error, StackTrace stack) {
+        debugPrint(
+            'FD4B frame processing failed; no trim acknowledgment sent: $error');
+      }));
+    }
+  }
+
+  HeartRateSample? _decodeHeartRate(List<int> data) {
+    if (data.length < 2) return null;
+    final flags = data[0];
+    var offset = 1;
+    final wide = (flags & 1) != 0;
+    if (wide && data.length < 3) return null;
+    final bpm = wide ? data[1] | (data[2] << 8) : data[1];
+    offset += wide ? 2 : 1;
+    final rr = <int>[];
+    if ((flags & 0x10) != 0) {
+      while (offset + 1 < data.length) {
+        final ticks = data[offset] | (data[offset + 1] << 8);
+        rr.add((ticks * 1000 / 1024).round());
+        offset += 2;
+      }
+    }
+    return HeartRateSample(DateTime.now().toUtc(), bpm, rr);
+  }
+
+  Future<void> _handleFrame(Uint8List raw) async {
+    final frame = Fd4bFrame.parse(raw);
+    if (!frame.checksumsValid) {
+      debugPrint('Dropped FD4B frame with invalid CRC');
+      return;
+    }
+    if (frame.packetType == packetHistoricalData) {
+      _pendingRecords.add(decodeHistoricalRecord(frame));
+    } else if (frame.packetType == packetMetadata &&
+        frame.opcode == historyEnd) {
+      final marker = parseHistoryEnd(frame);
+      final batch = List<HistoricalRecord>.unmodifiable(_pendingRecords);
+      if (batch.isNotEmpty) {
+        if (batch.length != marker.expectedRecordCount) {
+          throw StateError(
+            'History batch is incomplete (${batch.length}/${marker.expectedRecordCount}); trim was not acknowledged',
+          );
+        }
+        await _database.commitHistoricalBatch(
+          deviceId: _device!.remoteId.str,
+          records: batch,
+          marker: marker,
+        );
+        _pendingRecords.clear();
+        await _send(buildHistoricalDataResult(marker));
+      }
+    } else if (frame.packetType == packetEvent &&
+        isDoubleTapEvent(frame) &&
+        _alarmArmed) {
+      _alarmArmed = false;
+      _alarmTimer?.cancel();
+      _doubleTaps.add(DateTime.now().toUtc());
+    }
+  }
+
+  Future<void> startHistoricalSync() async {
+    _pendingRecords.clear();
+    await _send(buildGetHelloHarvard());
+    await _send(buildSendHistoricalData());
+  }
+
+  Future<void> setAlarm(DateTime whenUtc) async {
+    final scheduledAt = whenUtc.toUtc();
+    await _send(buildSetAlarmTime(scheduledAt));
+    _scheduledAlarmAt = scheduledAt;
+    _alarmDeadlineReported = false;
+    _alarmArmed = true;
+    _scheduleAlarmTimer();
+  }
+
+  Future<void> disableAlarm() async {
+    await _send(buildDisableAlarm());
+    _alarmTimer?.cancel();
+    _alarmTimer = null;
+    _scheduledAlarmAt = null;
+    _alarmDeadlineReported = false;
+    _alarmArmed = false;
+  }
+
+  void _scheduleAlarmTimer() {
+    _alarmTimer?.cancel();
+    final scheduledAt = _scheduledAlarmAt;
+    if (!_alarmArmed || scheduledAt == null) return;
+    final delay = scheduledAt.difference(DateTime.now().toUtc());
+    _alarmTimer = Timer(
+      delay.isNegative ? Duration.zero : delay,
+      checkAlarmDeadline,
+    );
+  }
+
+  void checkAlarmDeadline({DateTime? now}) {
+    final scheduledAt = _scheduledAlarmAt;
+    if (!_alarmArmed ||
+        _alarmDeadlineReported ||
+        scheduledAt == null ||
+        (now ?? DateTime.now().toUtc()).toUtc().isBefore(scheduledAt)) {
+      return;
+    }
+    _alarmDeadlineReported = true;
+    _alarmFirings.add((now ?? DateTime.now()).toUtc());
+  }
+
+  Future<void> testHaptic() => _send(buildRunHapticPattern());
+
+  Future<void> sendHapticPulse() => _send(buildRunHapticPattern());
+
+  Future<void> _send(Uint8List frame) async {
+    final characteristic = _commandCharacteristic;
+    if (characteristic == null) {
+      throw StateError('WHOOP command channel is not connected');
+    }
+    await characteristic.write(
+      frame,
+      withoutResponse: !characteristic.properties.write,
+    );
+  }
+
+  Future<void> disconnect() async {
+    for (final subscription in _subscriptions) {
+      await subscription.cancel();
+    }
+    _subscriptions.clear();
+    final device = _device;
+    _device = null;
+    _commandCharacteristic = null;
+    if (device != null) await device.disconnect();
+  }
+
+  Future<void> dispose() async {
+    if (_disposed) return;
+    _disposed = true;
+    _alarmTimer?.cancel();
+    _alarmTimer = null;
+    await disconnect();
+    await _heartRates.close();
+    await _doubleTaps.close();
+    await _alarmFirings.close();
+    await _battery.close();
+  }
+}

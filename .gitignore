@@ -1,0 +1,24 @@
+# Personal hardware captures and local exports
+captures/*.jsonl
+tests/fixtures/*.jsonl
+!tests/fixtures/*_synthetic.jsonl
+
+# Local databases and environment files
+*.db
+*.sqlite
+*.sqlite3
+.env
+.env.*
+!.env.example
+**/.env
+**/.env.*
+!**/.env.example
+
+# Generated build and tool state
+build/
+.dart_tool/
+.pytest_cache/
+.venv/
+__pycache__/
+*.py[cod]
+

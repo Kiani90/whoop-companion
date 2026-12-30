@@ -1,0 +1,32 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleDisplayName</key>
+    <string>WHOOP Companion</string>
+    <key>NSBluetoothAlwaysUsageDescription</key>
+    <string>Connect to your WHOOP strap to collect health data you choose to store locally.</string>
+    <key>NSBluetoothPeripheralUsageDescription</key>
+    <string>Connect to your WHOOP strap to collect health data you choose to store locally.</string>
+    <key>NSHealthShareUsageDescription</key>
+    <string>Read selected health and workout data to show it alongside your locally captured WHOOP data.</string>
+    <key>NSHealthUpdateUsageDescription</key>
+    <string>Write health samples you explicitly choose to sync to Apple Health.</string>
+    <key>UIBackgroundModes</key>
+    <array>
+        <string>bluetooth-central</string>
+        <string>bluetooth-peripheral</string>
+    </array>
+    <key>UIFileSharingEnabled</key>
+    <true/>
+    <key>LSSupportsOpeningDocumentsInPlace</key>
+    <true/>
+    <key>CFBundleURLTypes</key>
+    <array>
+        <dict>
+            <key>CFBundleURLSchemes</key>
+            <array><string>whoopcompanion</string></array>
+        </dict>
+    </array>
+</dict>
+</plist>

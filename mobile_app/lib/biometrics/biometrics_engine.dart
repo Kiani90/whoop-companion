@@ -1,0 +1,264 @@
+import 'dart:math' as math;
+
+class HrvSummary {
+  const HrvSummary(this.rmssdMs, this.sdnnMs, this.acceptedIntervals);
+  final double rmssdMs;
+  final double sdnnMs;
+  final int acceptedIntervals;
+}
+
+class RecoveryEstimate {
+  const RecoveryEstimate(this.score, this.hrvZ, this.restingHrZ);
+  final int score;
+  final double hrvZ;
+  final double restingHrZ;
+}
+
+class SleepEpoch {
+  const SleepEpoch(this.stage, this.seconds);
+  final String stage;
+  final int seconds;
+}
+
+class BiometricsEngine {
+  static const disclaimer =
+      'Experimental wellness estimates; not clinically validated and not a diagnosis.';
+
+  HrvSummary hrvFromRr(List<int> intervalsMs) {
+    final accepted = <double>[];
+    for (final rr in intervalsMs) {
+      if (rr < 300 || rr > 2000) continue;
+      if (accepted.isNotEmpty &&
+          (rr - accepted.last).abs() / accepted.last > 0.20) {
+        continue;
+      }
+      accepted.add(rr.toDouble());
+    }
+    if (accepted.length < 2) return const HrvSummary(0, 0, 0);
+    final differences = <double>[
+      for (var i = 1; i < accepted.length; i++) accepted[i] - accepted[i - 1],
+    ];
+    final rmssd =
+        math.sqrt(differences.map((v) => v * v).reduce((a, b) => a + b) /
+            differences.length);
+    final mean = accepted.reduce((a, b) => a + b) / accepted.length;
+    final variance = accepted.map((v) => math.pow(v - mean, 2).toDouble())
+            .reduce((a, b) => a + b) /
+        (accepted.length - 1);
+    return HrvSummary(rmssd, math.sqrt(variance), accepted.length);
+  }
+
+  RecoveryEstimate recovery({
+    required double hrv,
+    required double restingHr,
+    required List<double> hrvBaseline,
+    required List<double> restingHrBaseline,
+  }) {
+    final hz = _zScore(hrv, hrvBaseline);
+    final rz = _zScore(restingHr, restingHrBaseline);
+    final score = (100 / (1 + math.exp(-(0.75 * hz - 0.75 * rz))))
+        .round()
+        .clamp(0, 100)
+        .toInt();
+    return RecoveryEstimate(score, hz, rz);
+  }
+
+  double _zScore(double value, List<double> baseline) {
+    if (baseline.length < 2) return 0;
+    final mean = baseline.reduce((a, b) => a + b) / baseline.length;
+    final variance = baseline
+            .map((v) => math.pow(v - mean, 2).toDouble())
+            .reduce((a, b) => a + b) /
+        (baseline.length - 1);
+    final sd = math.sqrt(variance);
+    return sd == 0 ? 0 : (value - mean) / sd;
+  }
+
+  SleepEpoch classifySleepEpoch({
+    required int seconds,
+    required double heartRate,
+    required double movementVariance,
+    required double? rmssd,
+  }) {
+    if (movementVariance > 0.08 || heartRate > 100) {
+      return SleepEpoch('Awake', seconds);
+    }
+    if (heartRate < 55 && (rmssd ?? 0) > 40 && movementVariance < 0.015) {
+      return SleepEpoch('Deep', seconds);
+    }
+    if ((rmssd ?? 0) > 35 && heartRate >= 55 && heartRate < 85) {
+      return SleepEpoch('REM', seconds);
+    }
+    return SleepEpoch('Light', seconds);
+  }
+
+  double sleepDebtMinutes({
+    required double goalHours,
+    required List<double> sleepHoursLastSevenDays,
+  }) =>
+      math.max(
+            0.0,
+            goalHours * 7 -
+                sleepHoursLastSevenDays.fold<double>(0, (a, b) => a + b),
+          ) *
+          60;
+
+  double banisterTrimp({
+    required List<double> heartRates,
+    required double restingHeartRate,
+    required double maxHeartRate,
+    required double sexFactor,
+  }) {
+    if (maxHeartRate <= restingHeartRate || sexFactor <= 0) {
+      throw ArgumentError('Invalid heart-rate range or sex factor');
+    }
+    return heartRates.fold<double>(0, (sum, hr) {
+      final reserve =
+          ((hr - restingHeartRate) / (maxHeartRate - restingHeartRate))
+              .clamp(0.0, 1.0);
+      return sum + reserve * 0.64 * math.exp(sexFactor * reserve);
+    });
+  }
+
+  double edwardsTrimp(List<double> heartRates, double maxHeartRate) {
+    if (maxHeartRate <= 0) throw ArgumentError.value(maxHeartRate);
+    var score = 0.0;
+    for (final hr in heartRates) {
+      final fraction = hr / maxHeartRate;
+      score += fraction < 0.6
+          ? 1
+          : fraction < 0.7
+              ? 2
+              : fraction < 0.8
+                  ? 3
+                  : fraction < 0.9
+                      ? 4
+                      : 5;
+    }
+    return score;
+  }
+
+  double strainIndex(double edwardsScore) {
+    if (!edwardsScore.isFinite || edwardsScore < 0) {
+      throw ArgumentError.value(edwardsScore);
+    }
+    return (21 * math.log(1 + edwardsScore) / math.log(1001))
+        .clamp(0.0, 21.0);
+  }
+
+  double? skinTemperatureDeviation(
+    double currentCelsius,
+    List<double> priorFourteenDays,
+  ) {
+    if (priorFourteenDays.isEmpty) return null;
+    final sorted = [...priorFourteenDays]..sort();
+    final middle = sorted.length ~/ 2;
+    final median = sorted.length.isOdd
+        ? sorted[middle]
+        : (sorted[middle - 1] + sorted[middle]) / 2;
+    return currentCelsius - median;
+  }
+
+  double stressScore({required double hrvZ, required double restingHrZ}) =>
+      (100 / (1 + math.exp(-(restingHrZ - hrvZ))))
+          .round()
+          .clamp(0, 100)
+          .toDouble();
+
+  double illnessRadar({required double temperatureDeviationC, required double restingHrZ}) =>
+      (100 / (1 +
+              math.exp(-(temperatureDeviationC * 1.5 + restingHrZ * 0.7))))
+          .round()
+          .toDouble();
+
+  List<double> fitnessFatigueBalance(
+    List<double> dailyStrain, {
+    double ctlDays = 42,
+    double atlDays = 7,
+  }) {
+    if (ctlDays <= 0 || atlDays <= 0) throw ArgumentError('Time constants must be positive');
+    var ctl = 0.0, atl = 0.0;
+    for (final load in dailyStrain) {
+      ctl += (load - ctl) / ctlDays;
+      atl += (load - atl) / atlDays;
+    }
+    return [ctl, atl, ctl - atl];
+  }
+
+  double? respiratoryRateFromRr(List<int> intervalsMs) {
+    if (intervalsMs.length < 12 || intervalsMs.any((v) => v < 300 || v > 2000)) {
+      return null;
+    }
+    final times = <double>[0];
+    for (var i = 1; i < intervalsMs.length; i++) {
+      times.add(times.last + (intervalsMs[i - 1] + intervalsMs[i]) / 2000);
+    }
+    final values = intervalsMs.map((value) => value.toDouble()).toList();
+    final secondDerivatives = _naturalSplineSecondDerivatives(times, values);
+    final samples = <double>[];
+    for (var t = times.first; t <= times.last; t += 0.25) {
+      var i = 0;
+      while (i + 1 < times.length && times[i + 1] < t) {
+        i++;
+      }
+      if (i + 1 >= times.length) {
+        samples.add(values.last);
+        continue;
+      }
+      final width = times[i + 1] - times[i];
+      final a = (times[i + 1] - t) / width;
+      final b = (t - times[i]) / width;
+      samples.add(
+        a * values[i] +
+            b * values[i + 1] +
+            ((a * a * a - a) * secondDerivatives[i] +
+                    (b * b * b - b) * secondDerivatives[i + 1]) *
+                width *
+                width /
+                6,
+      );
+    }
+    if (samples.length < 16) return null;
+    final mean = samples.reduce((a, b) => a + b) / samples.length;
+    var bestFrequency = 0.0, bestPower = 0.0;
+    for (var frequency = 0.1; frequency <= 0.5; frequency += 0.01) {
+      var real = 0.0, imaginary = 0.0;
+      for (var i = 0; i < samples.length; i++) {
+        final angle = 2 * math.pi * frequency * i * 0.25;
+        real += (samples[i] - mean) * math.cos(angle);
+        imaginary -= (samples[i] - mean) * math.sin(angle);
+      }
+      final power = real * real + imaginary * imaginary;
+      if (power > bestPower) {
+        bestPower = power;
+        bestFrequency = frequency;
+      }
+    }
+    return bestFrequency * 60;
+  }
+
+  List<double> _naturalSplineSecondDerivatives(
+    List<double> x,
+    List<double> y,
+  ) {
+    final count = x.length;
+    final second = List<double>.filled(count, 0);
+    if (count < 3) return second;
+    final upper = List<double>.filled(count, 0);
+    final result = List<double>.filled(count, 0);
+    for (var i = 1; i < count - 1; i++) {
+      final left = x[i] - x[i - 1];
+      final right = x[i + 1] - x[i];
+      final span = x[i + 1] - x[i - 1];
+      final pivot = 2 * span - left * upper[i - 1];
+      upper[i] = right / pivot;
+      final slopeDelta =
+          6 * ((y[i + 1] - y[i]) / right - (y[i] - y[i - 1]) / left);
+      result[i] = (slopeDelta - left * result[i - 1]) / pivot;
+    }
+    for (var i = count - 2; i > 0; i--) {
+      second[i] = result[i] - upper[i] * second[i + 1];
+    }
+    return second;
+  }
+}
