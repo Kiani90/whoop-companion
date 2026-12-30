@@ -20,6 +20,10 @@
     <string>6.0</string>
     <key>LSRequiresIPhoneOS</key>
     <true/>
+    <key>UIMainStoryboardFile</key>
+    <string>Main</string>
+    <key>UILaunchStoryboardName</key>
+    <string>LaunchScreen</string>
     <key>NSBluetoothAlwaysUsageDescription</key>
     <string>Connect to your WHOOP strap to collect health data you choose to store locally.</string>
     <key>NSBluetoothPeripheralUsageDescription</key>

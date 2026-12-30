@@ -118,8 +118,16 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
     _alarmFiredSubscription?.cancel();
     _movementTimer?.cancel();
     _alarmCheckTimer?.cancel();
-    _ble?.dispose();
-    unawaited(_biofeedback.dispose());
+    final ble = _ble;
+    if (ble != null) {
+      unawaited(ble.dispose().catchError((Object error, StackTrace stack) {
+        debugPrint('BLE service cleanup failed: $error');
+      }));
+    }
+    unawaited(
+        _biofeedback.dispose().catchError((Object error, StackTrace stack) {
+      debugPrint('Biofeedback service cleanup failed: $error');
+    }));
     _automation.close();
     _strava?.dispose();
     super.dispose();
@@ -459,7 +467,6 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
           }
           final db = snapshot.data!;
           _strava ??= StravaService(db);
-          _health ??= HealthKitService();
           return Scaffold(
             appBar: AppBar(
               title: Text(_titles[_tab]),
@@ -1600,45 +1607,48 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
           const SizedBox(height: 16),
           Text('Health data', style: Theme.of(context).textTheme.titleLarge),
           OutlinedButton(
-            onPressed: _health == null
-                ? null
-                : () => _run(() async {
-                      final points = await _health!.read(
-                        DateTime.now().subtract(const Duration(days: 7)),
-                        DateTime.now(),
-                      );
-                      for (final point in points) {
-                        if (point.type != HealthDataType.SLEEP_ASLEEP &&
-                            point.type != HealthDataType.SLEEP_DEEP &&
-                            point.type != HealthDataType.SLEEP_REM) {
-                          continue;
-                        }
-                        final duration =
-                            point.dateTo.difference(point.dateFrom).inSeconds;
-                        if (duration > 0) {
-                          await (await _db).appendSleepEpoch(
-                            deviceId: 'health-${point.type.name}',
-                            at: point.dateTo,
-                            durationSeconds: duration,
-                            stage: point.type.name,
-                          );
-                        }
-                      }
-                      if (mounted) {
-                        setState(() {
-                          _healthPoints = points;
-                          _status = 'Read ${points.length} Health samples';
-                        });
-                      }
-                    }),
+            onPressed: () => _run(() async {
+              final health = _health ??= HealthKitService();
+              final points = await health.read(
+                DateTime.now().subtract(const Duration(days: 7)),
+                DateTime.now(),
+              );
+              for (final point in points) {
+                if (point.type != HealthDataType.SLEEP_ASLEEP &&
+                    point.type != HealthDataType.SLEEP_DEEP &&
+                    point.type != HealthDataType.SLEEP_REM) {
+                  continue;
+                }
+                final duration =
+                    point.dateTo.difference(point.dateFrom).inSeconds;
+                if (duration > 0) {
+                  await (await _db).appendSleepEpoch(
+                    deviceId: 'health-${point.type.name}',
+                    at: point.dateTo,
+                    durationSeconds: duration,
+                    stage: point.type.name,
+                  );
+                }
+              }
+              if (mounted) {
+                setState(() {
+                  _healthPoints = points;
+                  _status = 'Read ${points.length} Health samples';
+                });
+              }
+            }),
             child: const Text('Read Apple Health / Health Connect'),
           ),
           OutlinedButton(
-            onPressed: _health == null || _latestHr == null
+            onPressed: _latestHr == null
                 ? null
                 : () => _run(() async {
-                      final sample = _latestHr!;
-                      await _health!.writeSample(
+                      final sample = _latestHr;
+                      if (sample == null) {
+                        return;
+                      }
+                      final health = _health ??= HealthKitService();
+                      await health.writeSample(
                         type: HealthDataType.HEART_RATE,
                         value: sample.bpm.toDouble(),
                         start: sample.at,
