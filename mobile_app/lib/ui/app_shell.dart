@@ -103,6 +103,7 @@ class AppShell extends StatefulWidget {
 }
 
 class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
+  static const _dashboardCacheDuration = Duration(minutes: 5);
   static const _titles = [
     'Today',
     'Health',
@@ -140,6 +141,9 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
   WhoopBleService? _ble;
   StravaService? _strava;
   HealthKitService? _health;
+  Future<_DashboardData>? _dashboardFuture;
+  DateTime? _dashboardCacheDate;
+  DateTime? _dashboardCacheExpiresAt;
   List<HealthDataPoint> _healthPoints = [];
   StreamSubscription<HeartRateSample>? _hrSubscription;
   StreamSubscription<int>? _batterySubscription;
@@ -487,6 +491,19 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
     }
   }
 
+  void _invalidateDashboard() {
+    _dashboardFuture = null;
+    _dashboardCacheDate = null;
+    _dashboardCacheExpiresAt = null;
+  }
+
+  Future<void> _syncHistory() async {
+    final service = _ble;
+    if (service == null) return;
+    await service.startHistoricalSync();
+    _invalidateDashboard();
+  }
+
   Future<void> _handleAlarmFired(DateTime at, DateTime? scheduledAt) async {
     try {
       _alarmCheckTimer?.cancel();
@@ -692,7 +709,7 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
                     if (_ble == null) {
                       await _connect();
                     } else {
-                      await _ble!.startHistoricalSync();
+                      await _syncHistory();
                     }
                   });
                 },
@@ -817,7 +834,7 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
                     if (_ble == null) {
                       await _connect();
                     } else {
-                      await _ble!.startHistoricalSync();
+                      await _syncHistory();
                     }
                   });
                 },
@@ -952,6 +969,7 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
     } else {
       throw FormatException('Unsupported import format: $extension');
     }
+    _invalidateDashboard();
     if (mounted) {
       setState(() {
         _status =
@@ -1429,7 +1447,39 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
         },
       );
 
-  Future<_DashboardData> _loadDashboard(AppDatabase db) async {
+  Future<_DashboardData> _loadDashboard(AppDatabase db) {
+    final now = DateTime.now();
+    final today = DateTime(now.year, now.month, now.day);
+    final cached = _dashboardFuture;
+    final cacheExpiresAt = _dashboardCacheExpiresAt;
+    if (cached != null &&
+        _dashboardCacheDate == today &&
+        (cacheExpiresAt == null || now.isBefore(cacheExpiresAt))) {
+      return cached;
+    }
+
+    final load = _loadDashboardData(db, today);
+    _dashboardFuture = load;
+    _dashboardCacheDate = today;
+    _dashboardCacheExpiresAt = null;
+    load.then<void>(
+      (_) {
+        if (identical(_dashboardFuture, load)) {
+          _dashboardCacheExpiresAt =
+              DateTime.now().add(_dashboardCacheDuration);
+        }
+      },
+      onError: (Object error, StackTrace stackTrace) {
+        if (identical(_dashboardFuture, load)) _invalidateDashboard();
+      },
+    );
+    return load;
+  }
+
+  Future<_DashboardData> _loadDashboardData(
+    AppDatabase db,
+    DateTime todayDate,
+  ) async {
     final sensorRows = await db.recentSensorTicks(limit: 20000);
     final liveRows = await db.recentRealtimeHeartRates(limit: 3000);
     final sleepRows = await db.recentSleepEpochs(limit: 5000);
@@ -1444,7 +1494,6 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
         if (row['heart_rate_bpm'] is int) row['heart_rate_bpm'] as int,
     ];
     final now = DateTime.now();
-    final todayDate = DateTime(now.year, now.month, now.day);
     final recoveryHistory = await _dailyRecoveryHistory(db, todayDate);
     DailyRecoverySample? todayRecovery;
     for (final sample in recoveryHistory) {
@@ -1638,8 +1687,9 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
     final sleepHours =
         resolvedSleepSeconds == 0 ? null : resolvedSleepSeconds / 3600;
     _latestRecoveryScore = recovery;
-    _latestStrain =
-        _liveWorkoutStarted ? _engine.strainIndex(_workoutTrimp.totalTrimp) : strain;
+    _latestStrain = _liveWorkoutStarted
+        ? _engine.strainIndex(_workoutTrimp.totalTrimp)
+        : strain;
     final data = _DashboardData(
       sensorRows: sensorRows,
       liveRows: liveRows,
@@ -1677,67 +1727,64 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
     AppDatabase db,
     DateTime today,
   ) async {
-    return Future.wait([
-      for (final date in recoveryHistoryDays(today))
-        () async {
-          final start = DateTime(date.year, date.month, date.day);
-          final end = DateTime(date.year, date.month, date.day + 1);
-          final rows = await Future.wait([
-            db.sensorSamplesBetween(start, end),
-            db.realtimeSamplesBetween(start, end),
-          ]);
-          final daily = _RecoveryDayAccumulator();
+    final history = <DailyRecoverySample>[];
+    for (final date in recoveryHistoryDays(today)) {
+      final start = DateTime(date.year, date.month, date.day);
+      final end = DateTime(date.year, date.month, date.day + 1);
+      final sensorRows = await db.sensorSamplesBetween(start, end);
+      final liveRows = await db.realtimeSamplesBetween(start, end);
+      final daily = _RecoveryDayAccumulator();
 
-          void addRow(Map<String, Object?> row) {
-            final bpm = row['heart_rate_bpm'];
-            if (bpm is num && bpm > 0) daily.heartRates.add(bpm.toDouble());
-            final rr = _rrFromRow(row);
-            if (rr.length >= 2) {
-              final summary = _engine.hrvFromRr(rr);
-              if (summary.acceptedIntervals >= 2) {
-                daily.hrvValues.add(summary.rmssdMs);
-              }
-            }
+      void addRow(Map<String, Object?> row) {
+        final bpm = row['heart_rate_bpm'];
+        if (bpm is num && bpm > 0) daily.heartRates.add(bpm.toDouble());
+        final rr = _rrFromRow(row);
+        if (rr.length >= 2) {
+          final summary = _engine.hrvFromRr(rr);
+          if (summary.acceptedIntervals >= 2) {
+            daily.hrvValues.add(summary.rmssdMs);
           }
+        }
+      }
 
-          for (final row in rows[0]) {
-            addRow(row);
-          }
-          for (final row in rows[1]) {
-            addRow(row);
-          }
-          for (final point in _healthPoints) {
-            final pointDate = point.dateTo.toLocal();
-            if (pointDate.year != date.year ||
-                pointDate.month != date.month ||
-                pointDate.day != date.day ||
-                point.value is! NumericHealthValue) {
-              continue;
-            }
-            final value =
-                (point.value as NumericHealthValue).numericValue.toDouble();
-            if (!value.isFinite || value <= 0) continue;
-            if (point.type == HealthDataType.HEART_RATE_VARIABILITY_RMSSD) {
-              daily.hrvValues.add(value);
-            } else if (point.type == HealthDataType.RESTING_HEART_RATE) {
-              daily.healthRestingRates.add(value);
-            }
-          }
+      for (final row in sensorRows) {
+        addRow(row);
+      }
+      for (final row in liveRows) {
+        addRow(row);
+      }
+      for (final point in _healthPoints) {
+        final pointDate = point.dateTo.toLocal();
+        if (pointDate.year != date.year ||
+            pointDate.month != date.month ||
+            pointDate.day != date.day ||
+            point.value is! NumericHealthValue) {
+          continue;
+        }
+        final value =
+            (point.value as NumericHealthValue).numericValue.toDouble();
+        if (!value.isFinite || value <= 0) continue;
+        if (point.type == HealthDataType.HEART_RATE_VARIABILITY_RMSSD) {
+          daily.hrvValues.add(value);
+        } else if (point.type == HealthDataType.RESTING_HEART_RATE) {
+          daily.healthRestingRates.add(value);
+        }
+      }
 
-          return DailyRecoverySample(
-            date: date,
-            hrvMs: daily.hrvValues.isEmpty
-                ? null
-                : _medianValue(daily.hrvValues),
-            restingHrBpm: daily.healthRestingRates.isNotEmpty
-                ? _medianValue(daily.healthRestingRates)
-                : daily.heartRates.isEmpty
-                    ? null
-                    : daily.heartRates.reduce(
-                        (first, second) => first < second ? first : second),
-          );
-        }(),
-    ]);
+      history.add(
+        DailyRecoverySample(
+          date: date,
+          hrvMs: daily.hrvValues.isEmpty ? null : _medianValue(daily.hrvValues),
+          restingHrBpm: daily.healthRestingRates.isNotEmpty
+              ? _medianValue(daily.healthRestingRates)
+              : daily.heartRates.isEmpty
+                  ? null
+                  : daily.heartRates.reduce(
+                      (first, second) => first < second ? first : second),
+        ),
+      );
+    }
+    return history;
   }
 
   Widget _healthTab(AppDatabase db) => Column(
@@ -4009,6 +4056,7 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
                 }
               }
               if (mounted) {
+                _invalidateDashboard();
                 setState(() {
                   _healthPoints = points;
                   _status = 'Read ${points.length} Health samples';
@@ -4072,7 +4120,7 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
             leading: const Icon(Icons.sync, color: AppTheme.cyan),
             title: const Text('Lossless strap history sync'),
             subtitle: const Text('Append verified historical batches locally'),
-            onTap: _ble == null ? null : () => _run(_ble!.startHistoricalSync),
+            onTap: _ble == null ? null : () => _run(_syncHistory),
           ),
           const SizedBox(height: 16),
           Text('Import history', style: Theme.of(context).textTheme.titleLarge),
@@ -4096,6 +4144,7 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
             icon: Icons.upload_file,
             onPressed: () => _run(() async {
               final count = await (await _db).importHistoricalCsv(_csv.text);
+              _invalidateDashboard();
               if (mounted) {
                 setState(() => _status = 'Archived $count CSV rows locally');
               }
