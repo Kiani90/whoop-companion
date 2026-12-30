@@ -1,5 +1,6 @@
 import 'dart:io';
 import 'dart:convert';
+import 'dart:typed_data';
 
 import 'package:csv/csv.dart';
 import 'package:path/path.dart' as p;
@@ -147,6 +148,7 @@ class AppDatabase {
             BEGIN SELECT RAISE(ABORT, 'append-only table'); END
           ''');
         }
+
         await db.execute(
             'CREATE INDEX sensor_ticks_time ON sensor_ticks(hardware_timestamp_ms)');
         await db.execute(
@@ -693,7 +695,10 @@ class AppDatabase {
     );
   }
 
-  Future<int> importHistoricalCsv(String contents) async {
+  Future<int> importHistoricalCsv(
+    String contents, {
+    String sourceName = 'csv',
+  }) async {
     final rows = const CsvToListConverter().convert(contents);
     if (rows.isEmpty) return 0;
     final headers = rows.first.map((value) => value.toString().trim()).toList();
@@ -707,13 +712,79 @@ class AppDatabase {
         }
         await txn.insert('imported_csv_rows', {
           'imported_at_ms': DateTime.now().toUtc().millisecondsSinceEpoch,
-          'row_json': jsonEncode(record),
+          'row_json': jsonEncode({
+            '_source_name': sourceName,
+            'record': record,
+          }),
         });
         count++;
       }
       return count;
     });
   }
+
+  Future<int> importSqliteBytes(List<int> bytes,
+      {String sourceName = 'sqlite'}) async {
+    if (bytes.isEmpty) throw ArgumentError('SQLite import file is empty');
+    final temporary =
+        File('$_filePath.import-${DateTime.now().microsecondsSinceEpoch}');
+    await temporary.writeAsBytes(bytes, flush: true);
+    Database? source;
+    try {
+      source = await openDatabase(temporary.path, readOnly: true);
+      final tables = await source.rawQuery(
+        "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name",
+      );
+      final tableNames = tables
+          .map((row) => row['name'])
+          .whereType<String>()
+          .where((name) =>
+              name != 'android_metadata' && name != 'room_master_table')
+          .toList();
+      if (tableNames.isEmpty) {
+        throw const FormatException(
+            'SQLite file contains no importable tables');
+      }
+      final imported = await _db.transaction((txn) async {
+        var imported = 0;
+        for (final table in tableNames) {
+          final quotedTable = '"${table.replaceAll('"', '""')}"';
+          final rows = await source!.rawQuery('SELECT * FROM $quotedTable');
+          for (final row in rows) {
+            await txn.insert('imported_csv_rows', {
+              'imported_at_ms': DateTime.now().toUtc().millisecondsSinceEpoch,
+              'row_json': jsonEncode({
+                '_source_name': sourceName,
+                '_source_table': table,
+                'record': {
+                  for (final entry in row.entries)
+                    entry.key: entry.value is Uint8List
+                        ? {
+                            '_blob_base64':
+                                base64Encode(entry.value as Uint8List)
+                          }
+                        : entry.value,
+                },
+              }),
+            });
+            imported++;
+          }
+        }
+        return imported;
+      });
+      return imported;
+    } finally {
+      await source?.close();
+      if (await temporary.exists()) await temporary.delete();
+    }
+  }
+
+  Future<List<Map<String, Object?>>> recentImportedRows({int limit = 20}) =>
+      _db.query(
+        'imported_csv_rows',
+        orderBy: 'imported_at_ms DESC',
+        limit: limit,
+      );
 
   Future<void> close() => _db.close();
 }

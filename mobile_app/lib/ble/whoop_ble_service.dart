@@ -8,6 +8,7 @@ import '../storage/app_database.dart';
 
 const _heartRateUuid = '00002a37-0000-1000-8000-00805f9b34fb';
 const _batteryUuid = '00002a19-0000-1000-8000-00805f9b34fb';
+const _firmwareRevisionUuid = '00002a26-0000-1000-8000-00805f9b34fb';
 const _fd4bDiagnosticUuid = 'fd4b0007-cce1-4033-93ce-002d5875f58a';
 
 class HeartRateSample {
@@ -20,6 +21,7 @@ class HeartRateSample {
 class Fd4bCommandResponse {
   const Fd4bCommandResponse({
     required this.opcode,
+    required this.sequence,
     required this.status,
     required this.rawHex,
   });
@@ -30,6 +32,7 @@ class Fd4bCommandResponse {
     }
     return Fd4bCommandResponse(
       opcode: frame.opcode,
+      sequence: frame.sequence,
       status: frame.payload.isEmpty ? null : frame.payload.first,
       rawHex: frame.raw
           .map((byte) => byte.toRadixString(16).padLeft(2, '0'))
@@ -38,6 +41,7 @@ class Fd4bCommandResponse {
   }
 
   final int opcode;
+  final int sequence;
   final int? status;
   final String rawHex;
 
@@ -48,6 +52,7 @@ class WhoopBleService {
   WhoopBleService(this._database);
   final AppDatabase _database;
   final _heartRates = StreamController<HeartRateSample>.broadcast();
+  final _singleTaps = StreamController<DateTime>.broadcast();
   final _doubleTaps = StreamController<DateTime>.broadcast();
   final _alarmFirings = StreamController<DateTime>.broadcast();
   final _battery = StreamController<int>.broadcast();
@@ -59,17 +64,23 @@ class WhoopBleService {
   BluetoothCharacteristic? _commandCharacteristic;
   Timer? _alarmTimer;
   DateTime? _scheduledAlarmAt;
+  String? _firmwareVersion;
+  int? _batteryValue;
+  int? _hapticFallbackSequence;
   bool _alarmDeadlineReported = false;
   bool _alarmArmed = false;
   bool _disposed = false;
 
   Stream<HeartRateSample> get heartRates => _heartRates.stream;
+  Stream<DateTime> get singleTaps => _singleTaps.stream;
   Stream<DateTime> get doubleTaps => _doubleTaps.stream;
   Stream<DateTime> get alarmFirings => _alarmFirings.stream;
   Stream<int> get batteryPercent => _battery.stream;
   Stream<Fd4bCommandResponse> get commandResponses => _commandResponses.stream;
   bool get alarmArmed => _alarmArmed;
   DateTime? get scheduledAlarmAt => _scheduledAlarmAt;
+  String? get firmwareVersion => _firmwareVersion;
+  int? get currentBatteryPercent => _batteryValue;
 
   Future<BluetoothDevice> scanAndConnect(
       {Duration timeout = const Duration(seconds: 20)}) async {
@@ -107,6 +118,14 @@ class WhoopBleService {
       for (final characteristic in service.characteristics) {
         final uuid = characteristic.uuid.str128.toLowerCase();
         if (uuid == fd4bWriteUuid) command = characteristic;
+        if (uuid == _firmwareRevisionUuid) {
+          try {
+            final value = await characteristic.read();
+            _firmwareVersion = String.fromCharCodes(value).trim();
+          } catch (error) {
+            debugPrint('Could not read strap firmware revision: $error');
+          }
+        }
         if (uuid == _heartRateUuid ||
             uuid == _batteryUuid ||
             uuid == fd4bCommandResponseUuid ||
@@ -127,6 +146,16 @@ class WhoopBleService {
           } catch (error) {
             debugPrint('Could not subscribe to $uuid; continuing: $error');
           }
+          if (uuid == _batteryUuid) {
+            try {
+              final value = await characteristic.read();
+              if (value.isNotEmpty) {
+                _setBattery(value.first.clamp(0, 100).toInt());
+              }
+            } catch (error) {
+              debugPrint('Could not read strap battery level: $error');
+            }
+          }
         }
       }
     }
@@ -137,6 +166,7 @@ class WhoopBleService {
     }
     _commandCharacteristic = command;
     await _send(buildGetHelloHarvard());
+    await _send(buildSetClock(DateTime.now().toUtc()));
     await _send(buildToggleRealtimeHr(true));
   }
 
@@ -163,7 +193,7 @@ class WhoopBleService {
       return;
     }
     if (uuid == _batteryUuid && value.isNotEmpty) {
-      _battery.add(value.first.clamp(0, 100).toInt());
+      _setBattery(value.first.clamp(0, 100).toInt());
       return;
     }
     if (uuid != fd4bCommandResponseUuid &&
@@ -180,6 +210,11 @@ class WhoopBleService {
             'FD4B frame processing failed; no trim acknowledgment sent: $error');
       }));
     }
+  }
+
+  void _setBattery(int percent) {
+    _batteryValue = percent.clamp(0, 100).toInt();
+    _battery.add(_batteryValue!);
   }
 
   HeartRateSample? _decodeHeartRate(List<int> data) {
@@ -209,7 +244,29 @@ class WhoopBleService {
     }
     if (sourceUuid == fd4bCommandResponseUuid &&
         frame.packetType == packetCommandResponse) {
-      _commandResponses.add(Fd4bCommandResponse.fromFrame(frame));
+      final response = Fd4bCommandResponse.fromFrame(frame);
+      _commandResponses.add(response);
+      if (response.opcode == commandRunHapticsPattern &&
+          response.sequence == _hapticFallbackSequence) {
+        _hapticFallbackSequence = null;
+        if (!response.acknowledged) {
+          unawaited(_send(buildRunHapticPattern(patternId: 3)).catchError(
+            (Object error, StackTrace stack) {
+              debugPrint('Fallback wrist haptic pattern failed: $error');
+            },
+          ));
+        }
+      }
+      if (response.opcode == commandGetHelloHarvard) {
+        final printable = String.fromCharCodes(
+          frame.payload.where((byte) => byte >= 0x20 && byte <= 0x7e),
+        );
+        final match = RegExp(
+          r'(?:fw|firmware|version)[\s:=_-]*([0-9][A-Za-z0-9._-]*)',
+          caseSensitive: false,
+        ).firstMatch(printable);
+        if (match != null) _firmwareVersion = match.group(1);
+      }
     } else if (frame.packetType == packetHistoricalData) {
       _pendingRecords.add(decodeHistoricalRecord(frame));
     } else if (frame.packetType == packetMetadata &&
@@ -231,11 +288,17 @@ class WhoopBleService {
         await _send(buildHistoricalDataResult(marker));
       }
     } else if (frame.packetType == packetEvent &&
-        isDoubleTapEvent(frame) &&
+        (sourceUuid == fd4bCommandResponseUuid ||
+            sourceUuid == fd4bEventUuid ||
+            sourceUuid == _fd4bDiagnosticUuid) &&
         _alarmArmed) {
-      _alarmArmed = false;
-      _alarmTimer?.cancel();
-      _doubleTaps.add(DateTime.now().toUtc());
+      if (isSingleTapEvent(frame)) {
+        _singleTaps.add(DateTime.now().toUtc());
+      } else if (isDoubleTapEvent(frame)) {
+        _alarmArmed = false;
+        _alarmTimer?.cancel();
+        _doubleTaps.add(DateTime.now().toUtc());
+      }
     }
   }
 
@@ -245,14 +308,20 @@ class WhoopBleService {
     await _send(buildSendHistoricalData());
   }
 
+  Future<void> readAlarmTime() => _send(buildGetAlarmTime());
+
   Future<void> setAlarm(DateTime whenUtc) async {
     final scheduledAt = whenUtc.toUtc();
+    await _send(buildSetClock(DateTime.now().toUtc()));
     await _send(buildSetAlarmTime(scheduledAt));
     _scheduledAlarmAt = scheduledAt;
     _alarmDeadlineReported = false;
     _alarmArmed = true;
     _scheduleAlarmTimer();
   }
+
+  Future<void> snoozeAlarm({Duration duration = const Duration(minutes: 9)}) =>
+      setAlarm(DateTime.now().toUtc().add(duration));
 
   Future<void> disableAlarm() async {
     await _send(buildDisableAlarm());
@@ -283,10 +352,30 @@ class WhoopBleService {
       return;
     }
     _alarmDeadlineReported = true;
+    _alarmTimer?.cancel();
+    unawaited(_send(buildRunAlarm()).catchError(
+      (Object error, StackTrace stack) {
+        debugPrint('Could not send scheduled RUN_ALARM command: $error');
+      },
+    ));
     _alarmFirings.add((now ?? DateTime.now()).toUtc());
   }
 
-  Future<void> testHaptic() => _send(buildRunHapticPattern());
+  Future<void> triggerAlarmNow({DateTime? at}) async {
+    if (!_alarmArmed || _alarmDeadlineReported) return;
+    await _send(buildRunAlarm());
+    _alarmTimer?.cancel();
+    _alarmDeadlineReported = true;
+    _alarmFirings.add((at ?? DateTime.now()).toUtc());
+  }
+
+  Future<void> runAlarm() => _send(buildRunAlarm());
+
+  Future<void> testHaptic() async {
+    final frame = buildRunHapticPattern();
+    _hapticFallbackSequence = Fd4bFrame.parse(frame).sequence;
+    await _send(frame);
+  }
 
   Future<void> sendHapticPulse() => _send(buildRunHapticPattern());
 
@@ -295,10 +384,25 @@ class WhoopBleService {
     if (characteristic == null) {
       throw StateError('WHOOP command channel is not connected');
     }
-    await characteristic.write(
-      frame,
-      withoutResponse: !characteristic.properties.write,
-    );
+    try {
+      await characteristic.write(
+        frame,
+        withoutResponse: !characteristic.properties.write,
+      );
+    } catch (error) {
+      final message = error.toString().toLowerCase();
+      final compactMessage = message.replaceAll(RegExp(r'[\s_-]+'), '');
+      if (compactMessage.contains('insufficientauthentication') ||
+          compactMessage.contains('insufficientencryption') ||
+          compactMessage.contains('authenticationinsufficient') ||
+          compactMessage.contains('encryptioninsufficient')) {
+        throw StateError(
+          'iOS rejected the fd4b0002 write because the strap requires an OS-level bond. '
+          'Pair it through the official WHOOP app first, then reconnect here. ($error)',
+        );
+      }
+      rethrow;
+    }
   }
 
   Future<void> disconnect() async {
@@ -319,6 +423,7 @@ class WhoopBleService {
     _alarmTimer = null;
     await disconnect();
     await _heartRates.close();
+    await _singleTaps.close();
     await _doubleTaps.close();
     await _alarmFirings.close();
     await _battery.close();

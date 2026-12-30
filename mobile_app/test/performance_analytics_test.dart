@@ -81,8 +81,26 @@ void main() {
 
     expect(result.volumeKgReps, 800);
     expect(result.accelerationRmsG, closeTo(0.35355, 0.0001));
+    expect(result.accelerationPeakG, closeTo(0.5, 0.0001));
     expect(result.muscularLoad, greaterThan(0));
     expect(result.combinedLoad, closeTo(12 + result.muscularLoad, 0.0001));
+  });
+
+  test('strength intensity drop-off compares recent sets with early sets', () {
+    expect(
+      analytics.fatigueDropoffPercent(
+        baselineIntensities: [0.8, 1.0, 1.2, 0.7],
+        currentIntensity: 0.6,
+      ),
+      closeTo(40, 0.001),
+    );
+    expect(
+      analytics.fatigueDropoffPercent(
+        baselineIntensities: const [],
+        currentIntensity: 0.5,
+      ),
+      isNull,
+    );
   });
 
   test('nap duration recommendation follows sleep-debt threshold', () {

@@ -183,6 +183,92 @@ class ClinicalAnalytics {
         startUtc: startUtc,
         rrIntervalsMs: intervalsMs,
       );
+
+  Uint8List exportEdf(DateTime startUtc, List<int> intervalsMs) {
+    if (intervalsMs.isEmpty ||
+        intervalsMs.any((interval) => interval < 300 || interval > 2000)) {
+      throw ArgumentError.value(intervalsMs, 'intervalsMs');
+    }
+
+    var elapsedSeconds = 0.0;
+    final eventsByRecord = <int, StringBuffer>{};
+    for (final interval in intervalsMs) {
+      elapsedSeconds += interval / 1000;
+      final recordIndex = (elapsedSeconds - 1e-9).floor();
+      final buffer = eventsByRecord.putIfAbsent(recordIndex, StringBuffer.new);
+      buffer
+        ..write('+${elapsedSeconds.toStringAsFixed(3)}')
+        ..write('\x14RR=$interval\x14\x00');
+    }
+    final recordCount = eventsByRecord.keys.isEmpty
+        ? 1
+        : eventsByRecord.keys.reduce(
+              (first, second) => first > second ? first : second,
+            ) +
+            1;
+    final annotationRecords = List<String>.generate(
+      recordCount,
+      (index) => eventsByRecord[index]?.toString() ?? '',
+    );
+    final samplesPerRecord = math.max(
+      64,
+      annotationRecords.fold<int>(0, (maxLength, record) {
+        return math.max(maxLength, record.length);
+      }),
+    );
+    final start = startUtc.toUtc();
+    final header = <String>[
+      _edfField('0', 8),
+      _edfField('X X X X', 80),
+      _edfField('Startdate ${_edfDate(start)} ${_edfTime(start)}', 80),
+      _edfField(_edfDate(start), 8),
+      _edfField(_edfTime(start), 8),
+      _edfField('512', 8),
+      _edfField('EDF+C', 44),
+      _edfField('$recordCount', 8),
+      _edfField('1', 8),
+      _edfField('1', 4),
+      _edfField('EDF Annotations', 16),
+      _edfField('', 80),
+      _edfField('', 8),
+      _edfField('', 8),
+      _edfField('', 8),
+      _edfField('', 8),
+      _edfField('', 8),
+      _edfField('', 80),
+      _edfField('$samplesPerRecord', 8),
+      _edfField('', 32),
+    ].join();
+    final headerBytes = Uint8List.fromList(header.codeUnits);
+    if (headerBytes.length != 512) {
+      throw StateError('Generated EDF header has an invalid length');
+    }
+    final output = BytesBuilder(copy: false)..add(headerBytes);
+    for (final record in annotationRecords) {
+      final bytes = Uint8List(samplesPerRecord * 2);
+      final view = ByteData.sublistView(bytes);
+      for (var index = 0; index < record.length; index++) {
+        view.setUint16(index * 2, record.codeUnitAt(index), Endian.little);
+      }
+      output.add(bytes);
+    }
+    return output.takeBytes();
+  }
+
+  String _edfField(String value, int width) {
+    if (value.length > width || value.codeUnits.any((unit) => unit > 0x7f)) {
+      throw ArgumentError.value(value, 'value', 'EDF field does not fit');
+    }
+    return value.padRight(width);
+  }
+
+  String _edfDate(DateTime value) => '${value.day.toString().padLeft(2, '0')}.'
+      '${value.month.toString().padLeft(2, '0')}.'
+      '${(value.year % 100).toString().padLeft(2, '0')}';
+
+  String _edfTime(DateTime value) => '${value.hour.toString().padLeft(2, '0')}.'
+      '${value.minute.toString().padLeft(2, '0')}.'
+      '${value.second.toString().padLeft(2, '0')}';
 }
 
 class _BandPowers {

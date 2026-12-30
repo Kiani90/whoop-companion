@@ -28,15 +28,24 @@ class _ClinicalAnalyticsPanelState extends State<ClinicalAnalyticsPanel> {
   final _analytics = const ClinicalAnalytics();
   String? _exportStatus;
 
-  Future<void> _export({required bool fit}) async {
+  Future<void> _export({required bool fit, bool edf = false}) async {
     if (widget.rrIntervalsMs.isEmpty) {
       throw StateError('No R-R intervals are available to export');
     }
     final directory = await getApplicationDocumentsDirectory();
-    final extension = fit ? 'fit' : 'csv';
+    final extension = edf
+        ? 'edf'
+        : fit
+            ? 'fit'
+            : 'csv';
     final stamp = DateTime.now().toUtc().toIso8601String().replaceAll(':', '-');
     final file = File(p.join(directory.path, 'whoop-rr-$stamp.$extension'));
-    if (fit) {
+    if (edf) {
+      await file.writeAsBytes(
+        _analytics.exportEdf(widget.recordedAt, widget.rrIntervalsMs),
+        flush: true,
+      );
+    } else if (fit) {
       await file.writeAsBytes(
         _analytics.exportFit(widget.recordedAt, widget.rrIntervalsMs),
         flush: true,
@@ -126,6 +135,13 @@ class _ClinicalAnalyticsPanelState extends State<ClinicalAnalyticsPanel> {
                   icon: const Icon(Icons.monitor_heart_outlined),
                   label: const Text('Save HRV FIT'),
                 ),
+                OutlinedButton.icon(
+                  onPressed: widget.rrIntervalsMs.isEmpty
+                      ? null
+                      : () => _runExport(fit: false, edf: true),
+                  icon: const Icon(Icons.monitor_heart_outlined),
+                  label: const Text('Save RR EDF+'),
+                ),
               ],
             ),
             if (_exportStatus != null)
@@ -135,6 +151,7 @@ class _ClinicalAnalyticsPanelState extends State<ClinicalAnalyticsPanel> {
               ),
             const SizedBox(height: 6),
             Text(
+              'EDF+ contains time-stamped R-R annotations; no raw ECG waveform is supplied by this data source. '
               'Ectopic/outlier candidates are signal-quality flags, not a medical finding. '
               'LF/HF is an experimental autonomic summary and should not be used to diagnose disease.',
               style: Theme.of(context).textTheme.bodySmall,
@@ -145,10 +162,10 @@ class _ClinicalAnalyticsPanelState extends State<ClinicalAnalyticsPanel> {
     );
   }
 
-  Future<void> _runExport({required bool fit}) async {
+  Future<void> _runExport({required bool fit, bool edf = false}) async {
     setState(() => _exportStatus = 'Writing export…');
     try {
-      await _export(fit: fit);
+      await _export(fit: fit, edf: edf);
     } catch (error) {
       if (mounted) setState(() => _exportStatus = 'Export failed: $error');
     }

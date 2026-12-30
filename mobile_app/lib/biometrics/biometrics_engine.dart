@@ -14,6 +14,19 @@ class RecoveryEstimate {
   final double restingHrZ;
 }
 
+class IllnessRadarAssessment {
+  const IllnessRadarAssessment({
+    required this.score,
+    required this.availableMetrics,
+    required this.flaggedMetrics,
+  });
+
+  final int? score;
+  final int availableMetrics;
+  final int flaggedMetrics;
+  bool get elevated => availableMetrics >= 3 && flaggedMetrics >= 3;
+}
+
 class SleepEpoch {
   const SleepEpoch(this.stage, this.seconds);
   final String stage;
@@ -38,11 +51,12 @@ class BiometricsEngine {
     final differences = <double>[
       for (var i = 1; i < accepted.length; i++) accepted[i] - accepted[i - 1],
     ];
-    final rmssd =
-        math.sqrt(differences.map((v) => v * v).reduce((a, b) => a + b) /
+    final rmssd = math.sqrt(
+        differences.map((v) => v * v).reduce((a, b) => a + b) /
             differences.length);
     final mean = accepted.reduce((a, b) => a + b) / accepted.length;
-    final variance = accepted.map((v) => math.pow(v - mean, 2).toDouble())
+    final variance = accepted
+            .map((v) => math.pow(v - mean, 2).toDouble())
             .reduce((a, b) => a + b) /
         (accepted.length - 1);
     return HrvSummary(rmssd, math.sqrt(variance), accepted.length);
@@ -97,11 +111,11 @@ class BiometricsEngine {
     required List<double> sleepHoursLastSevenDays,
   }) =>
       math.max(
-            0.0,
-            goalHours * 7 -
-                sleepHoursLastSevenDays.fold<double>(0, (a, b) => a + b),
-          ) *
-          60;
+        0.0,
+        goalHours * 7 -
+            sleepHoursLastSevenDays.fold<double>(0, (a, b) => a + b),
+      ) *
+      60;
 
   double banisterTrimp({
     required List<double> heartRates,
@@ -112,7 +126,10 @@ class BiometricsEngine {
     if (maxHeartRate <= restingHeartRate || sexFactor <= 0) {
       throw ArgumentError('Invalid heart-rate range or sex factor');
     }
+    final minimumTrainingHeartRate =
+        _minimumTrainingHeartRate(restingHeartRate, maxHeartRate);
     return heartRates.fold<double>(0, (sum, hr) {
+      if (!hr.isFinite || hr < minimumTrainingHeartRate) return sum;
       final reserve =
           ((hr - restingHeartRate) / (maxHeartRate - restingHeartRate))
               .clamp(0.0, 1.0);
@@ -120,10 +137,19 @@ class BiometricsEngine {
     });
   }
 
-  double edwardsTrimp(List<double> heartRates, double maxHeartRate) {
-    if (maxHeartRate <= 0) throw ArgumentError.value(maxHeartRate);
+  double edwardsTrimp(
+    List<double> heartRates,
+    double maxHeartRate, {
+    double restingHeartRate = 55,
+  }) {
+    if (maxHeartRate <= restingHeartRate || restingHeartRate < 25) {
+      throw ArgumentError('Invalid resting or maximum heart-rate range');
+    }
+    final minimumTrainingHeartRate =
+        _minimumTrainingHeartRate(restingHeartRate, maxHeartRate);
     var score = 0.0;
     for (final hr in heartRates) {
+      if (!hr.isFinite || hr < minimumTrainingHeartRate) continue;
       final fraction = hr / maxHeartRate;
       score += fraction < 0.6
           ? 1
@@ -138,12 +164,18 @@ class BiometricsEngine {
     return score;
   }
 
+  double _minimumTrainingHeartRate(
+          double restingHeartRate, double maxHeartRate) =>
+      math.max(
+        restingHeartRate + 15,
+        restingHeartRate + 0.40 * (maxHeartRate - restingHeartRate),
+      );
+
   double strainIndex(double edwardsScore) {
     if (!edwardsScore.isFinite || edwardsScore < 0) {
       throw ArgumentError.value(edwardsScore);
     }
-    return (21 * math.log(1 + edwardsScore) / math.log(1001))
-        .clamp(0.0, 21.0);
+    return (21 * math.log(1 + edwardsScore) / math.log(1001)).clamp(0.0, 21.0);
   }
 
   double? skinTemperatureDeviation(
@@ -165,18 +197,50 @@ class BiometricsEngine {
           .clamp(0, 100)
           .toDouble();
 
-  double illnessRadar({required double temperatureDeviationC, required double restingHrZ}) =>
-      (100 / (1 +
-              math.exp(-(temperatureDeviationC * 1.5 + restingHrZ * 0.7))))
+  double illnessRadar(
+          {required double temperatureDeviationC,
+          required double restingHrZ}) =>
+      (100 / (1 + math.exp(-(temperatureDeviationC * 1.5 + restingHrZ * 0.7))))
           .round()
           .toDouble();
+
+  IllnessRadarAssessment assessMultiMetricIllness({
+    double? restingHrDeltaBpm,
+    double? temperatureDeviationC,
+    double? hrvToBaselineRatio,
+    double? respiratoryRateDelta,
+  }) {
+    final inputs = [
+      restingHrDeltaBpm,
+      temperatureDeviationC,
+      hrvToBaselineRatio,
+      respiratoryRateDelta,
+    ];
+    if (inputs.any((value) => value != null && !value.isFinite)) {
+      throw ArgumentError('Illness radar metrics must be finite');
+    }
+    final available = inputs.whereType<double>().length;
+    final flagged = [
+      restingHrDeltaBpm != null && restingHrDeltaBpm >= 3,
+      temperatureDeviationC != null && temperatureDeviationC >= 0.4,
+      hrvToBaselineRatio != null && hrvToBaselineRatio <= 0.9,
+      respiratoryRateDelta != null && respiratoryRateDelta >= 2,
+    ].where((value) => value).length;
+    return IllnessRadarAssessment(
+      score: available < 3 ? null : (flagged / available * 100).round(),
+      availableMetrics: available,
+      flaggedMetrics: flagged,
+    );
+  }
 
   List<double> fitnessFatigueBalance(
     List<double> dailyStrain, {
     double ctlDays = 42,
     double atlDays = 7,
   }) {
-    if (ctlDays <= 0 || atlDays <= 0) throw ArgumentError('Time constants must be positive');
+    if (ctlDays <= 0 || atlDays <= 0) {
+      throw ArgumentError('Time constants must be positive');
+    }
     var ctl = 0.0, atl = 0.0;
     for (final load in dailyStrain) {
       ctl += (load - ctl) / ctlDays;
@@ -185,8 +249,17 @@ class BiometricsEngine {
     return [ctl, atl, ctl - atl];
   }
 
+  String trainingFormStatus(double tsb) {
+    if (!tsb.isFinite) throw ArgumentError.value(tsb, 'tsb');
+    if (tsb >= 5) return 'Peaking';
+    if (tsb >= -10) return 'Optimal';
+    if (tsb >= -25) return 'Maintaining';
+    return 'Overreaching';
+  }
+
   double? respiratoryRateFromRr(List<int> intervalsMs) {
-    if (intervalsMs.length < 12 || intervalsMs.any((v) => v < 300 || v > 2000)) {
+    if (intervalsMs.length < 12 ||
+        intervalsMs.any((v) => v < 300 || v > 2000)) {
       return null;
     }
     final times = <double>[0];

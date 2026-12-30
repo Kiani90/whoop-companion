@@ -34,27 +34,39 @@ void main() {
       expect(frame.payload.first, 1);
     });
 
-    test('alarm UI commands produce SET_ALARM, DISABLE_ALARM and haptic frames',
+    test('alarm and haptic commands use the requested opcodes and payloads',
         () {
       final alarmAt = DateTime.utc(2026, 12, 30, 7);
+      final clockAt = DateTime.utc(2026, 12, 30, 6);
+      final clock = Fd4bFrame.parse(buildSetClock(clockAt));
       final setAlarm = Fd4bFrame.parse(buildSetAlarmTime(alarmAt));
+      final getAlarm = Fd4bFrame.parse(buildGetAlarmTime());
+      final runAlarm = Fd4bFrame.parse(buildRunAlarm());
       final disable = Fd4bFrame.parse(buildDisableAlarm());
       final haptic = Fd4bFrame.parse(buildRunHapticPattern());
 
-      expect(setAlarm.checksumsValid, isTrue);
-      expect(setAlarm.opcode, commandSetAlarmTime);
-      expect(setAlarm.payload[0], 4);
-      expect(setAlarm.payload[1], 0);
+      expect(clock.checksumsValid, isTrue);
+      expect(clock.opcode, 0x0a);
       expect(
-        ByteData.sublistView(setAlarm.payload).getUint32(2, Endian.little),
+        ByteData.sublistView(clock.payload).getUint32(0, Endian.little),
+        clockAt.millisecondsSinceEpoch ~/ 1000,
+      );
+      expect(setAlarm.checksumsValid, isTrue);
+      expect(setAlarm.opcode, 0x42);
+      expect(
+        ByteData.sublistView(setAlarm.payload).getUint32(0, Endian.little),
         alarmAt.millisecondsSinceEpoch ~/ 1000,
       );
+      expect(setAlarm.payload.last, 0); // 4-byte command alignment padding.
+      expect(getAlarm.opcode, 0x43);
+      expect(runAlarm.opcode, 0x44);
       expect(disable.checksumsValid, isTrue);
-      expect(disable.opcode, commandDisableAlarm);
-      expect(disable.payload.take(2), [2, 0xff]);
+      expect(disable.opcode, 0x45);
       expect(haptic.checksumsValid, isTrue);
-      expect(haptic.opcode, commandRunHapticsPattern);
-      expect(haptic.payload.take(5), [1, 1, 0, 0, 0]);
+      expect(haptic.opcode, 0x4f);
+      expect(haptic.payload.take(4), [1, 0, 0, 0]);
+      final fallback = Fd4bFrame.parse(buildRunHapticPattern(patternId: 3));
+      expect(fallback.payload.take(4), [3, 0, 0, 0]);
     });
 
     test('rejects invalid boundaries and trailing bytes', () {
@@ -73,6 +85,25 @@ void main() {
       final frames = parser.add(valid.sublist(5));
       expect(frames, hasLength(1));
       expect(Fd4bFrame.parse(frames.single).checksumsValid, isTrue);
+    });
+
+    test('recognizes single- and double-tap gesture event identifiers', () {
+      Fd4bFrame gesture(int eventId) => Fd4bFrame(
+            raw: Uint8List(0),
+            format: 1,
+            roleA: 0,
+            roleB: 0,
+            packetType: packetEvent,
+            sequence: 0,
+            opcode: eventId & 0xff,
+            payload: Uint8List.fromList([eventId >> 8]),
+            crc16Valid: true,
+            crc32Valid: true,
+          );
+
+      expect(isSingleTapEvent(gesture(eventSingleTap)), isTrue);
+      expect(isDoubleTapEvent(gesture(eventDoubleTap)), isTrue);
+      expect(isSingleTapEvent(gesture(eventDoubleTap)), isFalse);
     });
   });
 

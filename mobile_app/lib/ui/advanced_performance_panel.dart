@@ -46,6 +46,7 @@ class _AdvancedPerformancePanelState extends State<AdvancedPerformancePanel> {
   String? _analyzedActivity;
   OutdoorPerformance? _outdoorPerformance;
   int? _recommendedNapMinutes;
+  double? _fatigueDropoffPercent;
 
   @override
   void didUpdateWidget(covariant AdvancedPerformancePanel oldWidget) {
@@ -197,7 +198,11 @@ class _AdvancedPerformancePanelState extends State<AdvancedPerformancePanel> {
       final now = DateTime.now().toUtc();
       final sensorRows = await widget.database.recentSensorTicks(limit: 500);
       final acceleration = <AccelerationSample>[];
+      final movementWindowStart =
+          now.subtract(const Duration(minutes: 2)).millisecondsSinceEpoch;
       for (final row in sensorRows) {
+        final timestamp = row['hardware_timestamp_ms'] as int?;
+        if (timestamp == null || timestamp < movementWindowStart) continue;
         final x = row['gravity_x'] as num?;
         final y = row['gravity_y'] as num?;
         final z = row['gravity_z'] as num?;
@@ -222,12 +227,17 @@ class _AdvancedPerformancePanelState extends State<AdvancedPerformancePanel> {
       ];
       final cardioTrimp = _engine.edwardsTrimp(recentRates, 190);
       final priorSets = await widget.database.recentStrengthSets(limit: 10000);
-      final setNumber = priorSets
-              .where((row) =>
-                  (row['exercise'] as String).toLowerCase() ==
-                  exercise.toLowerCase())
-              .length +
-          1;
+      final sessionStart =
+          now.subtract(const Duration(hours: 3)).millisecondsSinceEpoch;
+      final sameExercise = priorSets
+          .where((row) =>
+              (row['exercise'] as String).toLowerCase() ==
+                  exercise.toLowerCase() &&
+              (row['created_at_ms'] as int) >= sessionStart)
+          .toList()
+        ..sort((first, second) => (first['created_at_ms'] as int)
+            .compareTo(second['created_at_ms'] as int));
+      final setNumber = sameExercise.length + 1;
       final load = _performance.analyzeStrengthSet(
         exercise: exercise,
         setNumber: setNumber,
@@ -235,6 +245,13 @@ class _AdvancedPerformancePanelState extends State<AdvancedPerformancePanel> {
         weightKg: weightKg,
         acceleration: acceleration,
         cardiovascularTrimp: cardioTrimp,
+      );
+      final fatigueDropoff = _performance.fatigueDropoffPercent(
+        baselineIntensities: [
+          for (final row in sameExercise)
+            (row['acceleration_rms_g'] as num).toDouble(),
+        ],
+        currentIntensity: load.accelerationRmsG,
       );
       await widget.database.appendStrengthSet(
         at: now,
@@ -252,6 +269,7 @@ class _AdvancedPerformancePanelState extends State<AdvancedPerformancePanel> {
         setState(() {
           _status =
               'Logged ${load.exercise} set $setNumber · ${load.combinedLoad.toStringAsFixed(1)} combined load';
+          _fatigueDropoffPercent = fatigueDropoff;
           _reps.clear();
         });
       }
@@ -378,6 +396,13 @@ class _AdvancedPerformancePanelState extends State<AdvancedPerformancePanel> {
             children: [
               Text('Strength trainer & muscular load',
                   style: Theme.of(context).textTheme.titleLarge),
+              const Text(
+                'Rep-intensity proxy from recent strap acceleration; this is not calibrated barbell velocity.',
+              ),
+              if (_fatigueDropoffPercent != null)
+                Text(
+                  'Estimated intensity drop-off · ${_fatigueDropoffPercent!.toStringAsFixed(1)}%',
+                ),
               TextField(
                 controller: _exercise,
                 textCapitalization: TextCapitalization.words,
@@ -433,7 +458,8 @@ class _AdvancedPerformancePanelState extends State<AdvancedPerformancePanel> {
                           ),
                           subtitle: Text(
                             '${set['reps']} reps × ${set['weight_kg']} kg · '
-                            'accel RMS ${set['acceleration_rms_g']} g',
+                            'accel RMS ${set['acceleration_rms_g']} g · '
+                            'intensity proxy',
                           ),
                           trailing: Text(
                             (set['combined_load'] as num).toStringAsFixed(1),

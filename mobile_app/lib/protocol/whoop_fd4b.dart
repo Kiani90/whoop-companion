@@ -13,7 +13,9 @@ const packetEvent = 48;
 const packetMetadata = 49;
 const commandLinkValid = 1;
 const commandToggleRealtimeHr = 3;
+const commandSetClock = 10;
 const commandSetAlarmTime = 66;
+const commandGetAlarmTime = 67;
 const commandRunAlarm = 68;
 const commandDisableAlarm = 69;
 const commandRunHapticsPattern = 79;
@@ -23,6 +25,7 @@ const commandGetHelloHarvard = 35;
 const historyStart = 1;
 const historyEnd = 2;
 const historyComplete = 3;
+const eventSingleTap = 13;
 const eventDoubleTap = 14;
 
 int crc16Modbus(List<int> bytes, {int initial = 0xffff}) {
@@ -72,7 +75,8 @@ class Fd4bFrame {
   final bool crc16Valid;
   final bool crc32Valid;
   bool get checksumsValid => crc16Valid && crc32Valid;
-  Uint8List get inner => Uint8List.fromList([packetType, sequence, opcode, ...payload]);
+  Uint8List get inner =>
+      Uint8List.fromList([packetType, sequence, opcode, ...payload]);
 
   int? get eventId => packetType == packetEvent && payload.isNotEmpty
       ? opcode | (payload.first << 8)
@@ -142,15 +146,22 @@ class Fd4bReassembler {
 Uint8List buildFd4bCommand(int opcode, [List<int> payload = const []]) {
   if (opcode < 0 || opcode > 255) throw RangeError.range(opcode, 0, 255);
   if (payload.any((byte) => byte < 0 || byte > 255)) {
-    throw ArgumentError.value(payload, 'payload', 'Every payload element must fit in one byte');
+    throw ArgumentError.value(
+        payload, 'payload', 'Every payload element must fit in one byte');
   }
-  final inner = <int>[packetCommand, _commandSequence++ & 0xff, opcode, ...payload];
+  final inner = <int>[
+    packetCommand,
+    _commandSequence++ & 0xff,
+    opcode,
+    ...payload
+  ];
   while (inner.length % 4 != 0) {
     inner.add(0);
   }
   final declared = inner.length + 4;
   if (declared > 16384) {
-    throw ArgumentError.value(payload.length, 'payload', 'Command frame exceeds 16 KiB');
+    throw ArgumentError.value(
+        payload.length, 'payload', 'Command frame exceeds 16 KiB');
   }
   final header = <int>[0xaa, 1, declared & 0xff, declared >> 8, 0, 1];
   final headerCrc = crc16Modbus(header);
@@ -202,11 +213,13 @@ class HistoricalRecord {
 
 HistoricalRecord decodeHistoricalRecord(Fd4bFrame frame) {
   if (!frame.checksumsValid || frame.packetType != packetHistoricalData) {
-    throw const FormatException('Historical frame has invalid checksums or packet type');
+    throw const FormatException(
+        'Historical frame has invalid checksums or packet type');
   }
   final b = frame.inner;
   if (frame.sequence != 18 || b.length < 75) {
-    throw const FormatException('Unsupported or truncated historical v18 record');
+    throw const FormatException(
+        'Unsupported or truncated historical v18 record');
   }
   final rrCount = b[15];
   if (rrCount > 8 || 16 + rrCount * 2 > b.length) {
@@ -217,6 +230,7 @@ HistoricalRecord decodeHistoricalRecord(Fd4bFrame frame) {
     final value = bytes.getFloat32(offset, Endian.little);
     return value.isFinite ? value : double.nan;
   }
+
   final x = finiteFloat(37), y = finiteFloat(41), z = finiteFloat(45);
   final tempRaw = bytes.getUint16(65, Endian.little);
   final spo2Raw = b[74];
@@ -266,31 +280,48 @@ HistoryEndMarker parseHistoryEnd(Fd4bFrame frame) {
 Uint8List buildHistoricalDataResult(HistoryEndMarker marker) =>
     marker.endData.length == 8
         ? buildFd4bCommand(commandHistoricalDataResult, [1, ...marker.endData])
-        : throw ArgumentError('HISTORY_END acknowledgment requires exactly 8 bytes');
+        : throw ArgumentError(
+            'HISTORY_END acknowledgment requires exactly 8 bytes');
 
 Uint8List buildToggleRealtimeHr(bool enabled) =>
     buildFd4bCommand(commandToggleRealtimeHr, [enabled ? 1 : 0]);
 
-Uint8List buildGetHelloHarvard() => buildFd4bCommand(commandGetHelloHarvard, [0]);
-Uint8List buildSendHistoricalData() => buildFd4bCommand(commandSendHistoricalData, [0]);
+Uint8List buildSetClock(DateTime whenUtc) {
+  final payload = ByteData(4)
+    ..setUint32(
+      0,
+      whenUtc.toUtc().millisecondsSinceEpoch ~/ 1000,
+      Endian.little,
+    );
+  return buildFd4bCommand(commandSetClock, payload.buffer.asUint8List());
+}
 
-Uint8List buildSetAlarmTime(DateTime whenUtc, {int alarmIndex = 0}) {
-  final payload = ByteData(20)
-    ..setUint8(0, 4)
-    ..setUint8(1, alarmIndex)
-    ..setUint32(2, whenUtc.toUtc().millisecondsSinceEpoch ~/ 1000, Endian.little)
-    ..setUint16(6, 0, Endian.little);
+Uint8List buildGetAlarmTime() => buildFd4bCommand(commandGetAlarmTime);
+
+Uint8List buildGetHelloHarvard() =>
+    buildFd4bCommand(commandGetHelloHarvard, [0]);
+Uint8List buildSendHistoricalData() =>
+    buildFd4bCommand(commandSendHistoricalData, [0]);
+
+Uint8List buildSetAlarmTime(DateTime whenUtc) {
+  final payload = ByteData(4)
+    ..setUint32(
+      0,
+      whenUtc.toUtc().millisecondsSinceEpoch ~/ 1000,
+      Endian.little,
+    );
   return buildFd4bCommand(commandSetAlarmTime, payload.buffer.asUint8List());
 }
 
-Uint8List buildDisableAlarm({int alarmIndex = 0xff}) =>
-    buildFd4bCommand(commandDisableAlarm, [2, alarmIndex]);
+Uint8List buildDisableAlarm() => buildFd4bCommand(commandDisableAlarm);
 
 Uint8List buildRunHapticPattern({int patternId = 1}) =>
-    buildFd4bCommand(commandRunHapticsPattern, [patternId, 1, 0, 0, 0]);
+    buildFd4bCommand(commandRunHapticsPattern, [patternId, 0, 0, 0]);
 
-Uint8List buildRunAlarm({int alarmIndex = 0}) =>
-    buildFd4bCommand(commandRunAlarm, [2, alarmIndex]);
+Uint8List buildRunAlarm() => buildFd4bCommand(commandRunAlarm);
 
 bool isDoubleTapEvent(Fd4bFrame frame) =>
     frame.checksumsValid && frame.eventId == eventDoubleTap;
+
+bool isSingleTapEvent(Fd4bFrame frame) =>
+    frame.checksumsValid && frame.eventId == eventSingleTap;

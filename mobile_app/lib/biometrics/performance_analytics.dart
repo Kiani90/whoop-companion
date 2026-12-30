@@ -177,6 +177,11 @@ class PerformanceAnalytics {
                 .map((value) => value * value)
                 .reduce((a, b) => a + b) /
             dynamicMagnitudes.length);
+    final accelerationPeakG = dynamicMagnitudes.isEmpty
+        ? 0.0
+        : dynamicMagnitudes
+            .map((value) => value.abs())
+            .reduce((first, second) => first > second ? first : second);
     final volumeKgReps = weightKg * reps;
     final muscularLoad =
         math.log(1 + volumeKgReps / 100) + math.min(accelerationRmsG * 10, 10);
@@ -187,9 +192,28 @@ class PerformanceAnalytics {
       weightKg: weightKg,
       volumeKgReps: volumeKgReps,
       accelerationRmsG: accelerationRmsG,
+      accelerationPeakG: accelerationPeakG,
       muscularLoad: muscularLoad,
       combinedLoad: cardiovascularTrimp + muscularLoad,
     );
+  }
+
+  double? fatigueDropoffPercent({
+    required List<double> baselineIntensities,
+    required double currentIntensity,
+  }) {
+    if (!currentIntensity.isFinite ||
+        currentIntensity < 0 ||
+        baselineIntensities.any((value) => !value.isFinite || value < 0)) {
+      throw ArgumentError('Intensity values must be finite and non-negative');
+    }
+    final baseline =
+        baselineIntensities.where((value) => value > 0).take(3).toList();
+    if (baseline.isEmpty || baseline.reduce((a, b) => a + b) <= 0) {
+      return null;
+    }
+    final mean = baseline.reduce((a, b) => a + b) / baseline.length;
+    return ((mean - currentIntensity) / mean * 100).clamp(0.0, 100.0);
   }
 }
 
@@ -224,6 +248,7 @@ class StrengthSetLoad {
     required this.weightKg,
     required this.volumeKgReps,
     required this.accelerationRmsG,
+    required this.accelerationPeakG,
     required this.muscularLoad,
     required this.combinedLoad,
   });
@@ -234,6 +259,7 @@ class StrengthSetLoad {
   final double weightKg;
   final double volumeKgReps;
   final double accelerationRmsG;
+  final double accelerationPeakG;
   final double muscularLoad;
   final double combinedLoad;
 }

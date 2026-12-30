@@ -9,6 +9,7 @@ environment:
 dependencies:
   flutter:
     sdk: flutter
+  archive: ^4.0.7
   flutter_blue_plus: ^1.35.5
   sqflite: ^2.4.1
   path_provider: ^2.1.5

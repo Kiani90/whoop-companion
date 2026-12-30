@@ -59,6 +59,28 @@ void main() {
     );
   });
 
+  test('EDF+ export has a valid fixed header and time-stamped RR annotations',
+      () {
+    final edf = analytics.exportEdf(
+      DateTime.utc(2026, 1, 1),
+      const [900, 1100, 1000],
+    );
+    final header = String.fromCharCodes(edf.sublist(0, 512));
+    final annotationText = String.fromCharCodes([
+      for (var index = 512; index + 1 < edf.length; index += 2) edf[index],
+    ]);
+
+    expect(edf.length, greaterThan(512));
+    expect(header.substring(0, 8).trim(), '0');
+    expect(header.substring(192, 236).trim(), 'EDF+C');
+    expect(header.substring(236, 244).trim(), '3');
+    expect(header.substring(256, 272).trim(), 'EDF Annotations');
+    expect(annotationText, contains('RR=900'));
+    expect(annotationText, contains('RR=1100'));
+    expect(() => analytics.exportEdf(DateTime.utc(2026), [250]),
+        throwsArgumentError);
+  });
+
   test('cycle-phase physiology adjusts luteal HRV and RHR baselines', () {
     const tracker = CyclePhaseTracker();
     final start = DateTime.utc(2026, 1, 1);

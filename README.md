@@ -16,6 +16,12 @@ services only.
   and export, and a local daily journal.
 - Performance, autonomic, metabolic, bloodwork, and cycle-phase tools. These
   are exploratory estimates, not clinical measurements or medical advice.
+- 42-day/7-day training-load trends, Strava-aligned outdoor VO₂/drift
+  estimates, multi-metric wellness alerts, and a travel-offset circadian
+  planner.
+- Local CSV and SQLite row archives plus CSV files inside WHOOP export ZIPs;
+  raw R-R data can be exported as CSV, FIT, or EDF+ annotations. EDF+ export
+  contains R-R events, not an ECG waveform.
 - Optional AI Coach integration. Provider keys are stored in the device
   keychain; a user-approved summary is sent to the selected AI provider when
   requesting a response.
@@ -25,6 +31,12 @@ Wake-up webhooks and Shortcuts are attempted once when the scheduled time is
 detected or when the strap reports alarm dismissal. Mobile operating systems
 may suspend app timers in the background; a missed deadline is checked when
 the app resumes, but execution is not guaranteed while the app is terminated.
+In-the-Green checks the local recovery estimate during the 30 minutes before
+the target while the app is active, with the strap's exact-time alarm retained
+as a fallback. Single-tap snooze and double-tap dismissal depend on the strap's
+event identifiers and require device verification. Firmware and battery level
+are shown when exposed by standard BLE characteristics; charging and wrist
+detection are shown as unavailable when the strap does not report them.
 Live workout location access is requested only when starting GPS tracking and
 is limited to use while the app is active.
 
@@ -55,8 +67,9 @@ For an authorized, interactive FD4B command diagnostic, run
 `python -m scripts.probe_haptic_alarm`. It subscribes to response/event/data
 channels, sends the session hello, and requires a typed confirmation for each
 clock, haptic, or alarm command. It does not sweep opcodes automatically, and
-the known history-trim acknowledgment is blocked. A real strap response is
-required before changing production opcode definitions.
+the known history-trim acknowledgment is blocked. Alarm and haptic opcode
+behavior has not been verified against physical strap firmware; test on
+hardware before relying on it for wake-up use.
 
 ## iOS build and sideloading
 

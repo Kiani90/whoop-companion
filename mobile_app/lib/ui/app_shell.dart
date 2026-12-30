@@ -1,8 +1,11 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:io';
 import 'dart:math' as math;
 
+import 'package:archive/archive.dart';
 import 'package:fl_chart/fl_chart.dart';
+import 'package:file_picker/file_picker.dart';
 import 'package:flutter/foundation.dart';
 // ignore: deprecated_member_use
 import 'package:flutter/material.dart';
@@ -12,6 +15,7 @@ import 'package:geolocator/geolocator.dart';
 import 'package:health/health.dart';
 
 import '../biometrics/biometrics_engine.dart';
+import '../biometrics/circadian_planner.dart';
 import '../biometrics/clinical_analytics.dart';
 import '../ble/biofeedback_service.dart';
 import '../ble/whoop_ble_service.dart';
@@ -25,6 +29,8 @@ import 'ai_coach_panel.dart';
 import 'automation_panel.dart';
 import 'biofeedback_panel.dart';
 import 'clinical_analytics_panel.dart';
+import 'circadian_planner_panel.dart';
+import 'live_workout_coach.dart';
 import 'lab_vault_panel.dart';
 import 'metabolic_panel.dart';
 import 'progress_ring.dart';
@@ -49,6 +55,45 @@ enum _CoachPage {
   breathwork
 }
 
+double? _restingHrDelta(
+  List<Map<String, Object?>> sensorRows,
+  List<Map<String, Object?>> liveRows,
+  List<double> healthValues,
+) {
+  final byDay = <String, double>{};
+  for (final row in [...sensorRows, ...liveRows]) {
+    final timestamp = row['hardware_timestamp_ms'] as int? ??
+        row['sample_timestamp_ms'] as int?;
+    final bpm = row['heart_rate_bpm'] as int?;
+    if (timestamp == null || bpm == null) continue;
+    final day = DateTime.fromMillisecondsSinceEpoch(timestamp, isUtc: true)
+        .toIso8601String()
+        .substring(0, 10);
+    final previous = byDay[day];
+    if (previous == null || bpm < previous) byDay[day] = bpm.toDouble();
+  }
+  final days = byDay.keys.toList()..sort();
+  if (days.length >= 4) {
+    final pastDays = days.take(days.length - 1).toList();
+    final baseline = pastDays
+        .skip(pastDays.length > 7 ? pastDays.length - 7 : 0)
+        .map((day) => byDay[day]!)
+        .toList();
+    return byDay[days.last]! - _medianValue(baseline);
+  }
+  if (healthValues.length < 4) return null;
+  return healthValues.first -
+      _medianValue(healthValues.skip(1).take(7).toList());
+}
+
+double _medianValue(List<double> values) {
+  final sorted = [...values]..sort();
+  final middle = sorted.length ~/ 2;
+  return sorted.length.isOdd
+      ? sorted[middle]
+      : (sorted[middle - 1] + sorted[middle]) / 2;
+}
+
 class AppShell extends StatefulWidget {
   const AppShell({super.key});
 
@@ -66,6 +111,8 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
   ];
 
   final _engine = BiometricsEngine();
+  final _circadianPlanner = const CircadianPlanner();
+  final _liveWorkoutCoach = const LiveWorkoutCoach();
   final _clinicalAnalytics = const ClinicalAnalytics();
   final _cycleTracker = const CyclePhaseTracker();
   final _clientId = TextEditingController();
@@ -95,6 +142,7 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
   StreamSubscription<int>? _batterySubscription;
   StreamSubscription<Fd4bCommandResponse>? _commandResponseSubscription;
   StreamSubscription<Position>? _positionSubscription;
+  StreamSubscription<DateTime>? _singleTapSubscription;
   StreamSubscription<DateTime>? _doubleTapSubscription;
   StreamSubscription<DateTime>? _alarmFiredSubscription;
   Timer? _movementTimer;
@@ -106,6 +154,7 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
   int? _batteryPercent;
   Fd4bCommandResponse? _lastFd4bResponse;
   double? _latestStrain;
+  double _latestRestingHeartRate = 55;
   final List<Position> _routePositions = [];
   final List<double> _liveHeartRateHistory = [];
   Position? _lastPosition;
@@ -129,7 +178,7 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
   TimeOfDay _alarmTime = const TimeOfDay(hour: 7, minute: 0);
   TimeOfDay _bedtime = const TimeOfDay(hour: 22, minute: 30);
   double _sleepGoalHours = 8;
-  double _greenThreshold = 60;
+  double _greenThreshold = 67;
   double _caffeineHalfLifeHours = 5;
   bool _cycleTrackingEnabled = false;
   DateTime? _cycleStartDate;
@@ -154,6 +203,7 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
     _batterySubscription?.cancel();
     _commandResponseSubscription?.cancel();
     _positionSubscription?.cancel();
+    _singleTapSubscription?.cancel();
     _doubleTapSubscription?.cancel();
     _alarmFiredSubscription?.cancel();
     _movementTimer?.cancel();
@@ -203,7 +253,17 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
     _alarmCheckTimer?.cancel();
     _alarmCheckTimer = null;
     if (scheduledAt == null) return;
-    final delay = scheduledAt.difference(DateTime.now().toUtc());
+    final now = DateTime.now().toUtc();
+    var nextCheck = scheduledAt;
+    if (_alarmMode == AlarmMode.inTheGreen) {
+      final windowStart = scheduledAt.subtract(const Duration(minutes: 30));
+      nextCheck = now.isBefore(windowStart)
+          ? windowStart
+          : now.isBefore(scheduledAt)
+              ? now.add(const Duration(minutes: 1))
+              : scheduledAt;
+    }
+    final delay = nextCheck.difference(now);
     _alarmCheckTimer = Timer(
       delay.isNegative ? Duration.zero : delay,
       () => unawaited(_checkScheduledAlarm()),
@@ -212,6 +272,28 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
 
   Future<void> _checkScheduledAlarm() async {
     try {
+      final scheduledAt = await _automation.scheduledWakeUpAlarm();
+      final now = DateTime.now().toUtc();
+      if (_alarmMode == AlarmMode.inTheGreen &&
+          scheduledAt != null &&
+          now.isBefore(scheduledAt)) {
+        final windowStart = scheduledAt.subtract(const Duration(minutes: 30));
+        if (!now.isBefore(windowStart)) {
+          final data = await _loadDashboard(await _db);
+          if (data.recoveryScore != null &&
+              data.recoveryScore! >= _greenThreshold) {
+            final service = _ble;
+            if (service != null) {
+              await service.triggerAlarmNow(at: now);
+            } else {
+              await _handleAlarmFired(now, scheduledAt);
+            }
+            return;
+          }
+        }
+        _scheduleAlarmCheck(scheduledAt);
+        return;
+      }
       final fired = await _automation.checkScheduledAlarm();
       if (fired && mounted) {
         setState(() =>
@@ -298,6 +380,7 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
     final service = WhoopBleService(await _db);
     final device = await service.scanAndConnect();
     _ble = service;
+    _batteryPercent = service.currentBatteryPercent;
     await _hrSubscription?.cancel();
     _hrSubscription = service.heartRates.listen((sample) {
       _biofeedback.addRrIntervals(sample.at, sample.rrIntervalsMs);
@@ -314,7 +397,11 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
               _liveHeartRateHistory.removeAt(0);
             }
             _latestStrain = _engine.strainIndex(
-              _engine.edwardsTrimp(_liveHeartRateHistory, 190),
+              _engine.edwardsTrimp(
+                _liveHeartRateHistory,
+                190,
+                restingHeartRate: _latestRestingHeartRate,
+              ),
             );
           }
         });
@@ -327,13 +414,23 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
     });
     await _commandResponseSubscription?.cancel();
     _commandResponseSubscription = service.commandResponses.listen((frame) {
-      if (![commandRunHapticsPattern, commandSetAlarmTime, commandDisableAlarm]
-          .contains(frame.opcode)) {
+      if (![
+        commandRunHapticsPattern,
+        commandSetAlarmTime,
+        commandGetAlarmTime,
+        commandDisableAlarm,
+        commandRunAlarm,
+        commandGetHelloHarvard
+      ].contains(frame.opcode)) {
         return;
       }
       if (mounted) {
         setState(() => _lastFd4bResponse = frame);
       }
+    });
+    await _singleTapSubscription?.cancel();
+    _singleTapSubscription = service.singleTaps.listen((at) {
+      unawaited(_handleAlarmSnoozed(at));
     });
     await _doubleTapSubscription?.cancel();
     _doubleTapSubscription = service.doubleTaps.listen((at) {
@@ -355,6 +452,8 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
 
   Future<void> _handleAlarmFired(DateTime at, DateTime? scheduledAt) async {
     try {
+      _alarmCheckTimer?.cancel();
+      _alarmCheckTimer = null;
       final cycle = scheduledAt ?? await _automation.scheduledWakeUpAlarm();
       if (cycle == null) {
         throw StateError('The scheduled alarm cycle could not be identified');
@@ -371,6 +470,24 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
     } catch (error) {
       if (mounted) {
         setState(() => _status = 'Scheduled wake-up action failed: $error');
+      }
+    }
+  }
+
+  Future<void> _handleAlarmSnoozed(DateTime at) async {
+    final service = _ble;
+    if (service == null) return;
+    final wakeAt = at.add(const Duration(minutes: 9));
+    try {
+      await _automation.scheduleWakeUpAlarm(wakeAt);
+      await service.setAlarm(wakeAt);
+      _scheduleAlarmCheck(wakeAt);
+      if (mounted) {
+        setState(() => _status = 'Strap tap detected; snoozed for 9 minutes.');
+      }
+    } catch (error) {
+      if (mounted) {
+        setState(() => _status = 'Could not snooze the strap alarm: $error');
       }
     }
   }
@@ -568,6 +685,25 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
                         : '$_batteryPercent%',
                   ),
                 ),
+              if (_ble != null)
+                ListTile(
+                  leading: const Icon(Icons.info_outline, color: AppTheme.cyan),
+                  title: const Text('Firmware'),
+                  trailing: Text(_ble!.firmwareVersion ?? 'Not reported'),
+                ),
+              if (_ble != null)
+                const ListTile(
+                  leading: Icon(Icons.watch, color: AppTheme.cyan),
+                  title: Text('Wrist detection'),
+                  trailing: Text('Not reported by strap'),
+                ),
+              if (_ble != null)
+                const ListTile(
+                  leading:
+                      Icon(Icons.battery_charging_full, color: AppTheme.cyan),
+                  title: Text('Charging status'),
+                  trailing: Text('Not reported by strap'),
+                ),
             ],
           ),
         ),
@@ -732,6 +868,61 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
     }
   }
 
+  Future<void> _pickHistoricalImport() async {
+    final result = await FilePicker.platform.pickFiles(
+      type: FileType.custom,
+      allowedExtensions: const ['db', 'sqlite', 'csv', 'zip'],
+      withData: true,
+    );
+    if (result == null || result.files.isEmpty) return;
+    final picked = result.files.single;
+    final bytes = picked.bytes ??
+        (picked.path == null ? null : await File(picked.path!).readAsBytes());
+    if (bytes == null || bytes.isEmpty) {
+      throw StateError('The selected import file could not be read');
+    }
+
+    final database = await _db;
+    final extension = picked.extension?.toLowerCase();
+    var count = 0;
+    if (extension == 'db' || extension == 'sqlite') {
+      count = await database.importSqliteBytes(
+        bytes,
+        sourceName: picked.name,
+      );
+    } else if (extension == 'csv') {
+      count = await database.importHistoricalCsv(
+        utf8.decode(bytes),
+        sourceName: picked.name,
+      );
+    } else if (extension == 'zip') {
+      final bundle = ZipDecoder().decodeBytes(bytes);
+      var foundCsv = false;
+      for (final entry in bundle.files) {
+        if (!entry.isFile || !entry.name.toLowerCase().endsWith('.csv')) {
+          continue;
+        }
+        foundCsv = true;
+        final content = entry.content;
+        count += await database.importHistoricalCsv(
+          utf8.decode(content),
+          sourceName: '${picked.name}:${entry.name}',
+        );
+      }
+      if (!foundCsv) {
+        throw const FormatException('ZIP contains no CSV data files');
+      }
+    } else {
+      throw FormatException('Unsupported import format: $extension');
+    }
+    if (mounted) {
+      setState(() {
+        _status =
+            'Imported $count historical rows from ${picked.name}; source records are retained locally.';
+      });
+    }
+  }
+
   @override
   Widget build(BuildContext context) => FutureBuilder<AppDatabase>(
         future: _databaseFuture,
@@ -880,7 +1071,9 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
                       label: 'Strain',
                       value: data.strain,
                       maxValue: 21,
-                      detail: data.strain == null ? 'No HR samples' : 'of 21',
+                      detail: data.hasStrainSamples
+                          ? 'of 21'
+                          : 'No strap HR samples today',
                       color: AppTheme.amber,
                     ),
                   ),
@@ -933,6 +1126,47 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
                   ],
                 ),
                 onTap: () => setState(() => _tab = 3),
+              ),
+              GlassCard(
+                padding: const EdgeInsets.all(14),
+                child: Row(
+                  children: [
+                    Icon(
+                      data.illnessRadar.elevated
+                          ? Icons.warning_amber_rounded
+                          : Icons.health_and_safety_outlined,
+                      color: data.illnessRadar.elevated
+                          ? AppTheme.amber
+                          : AppTheme.cyan,
+                    ),
+                    const SizedBox(width: 10),
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            'Illness & overtraining radar',
+                            style: Theme.of(context).textTheme.titleSmall,
+                          ),
+                          Text(
+                            data.illnessRadar.score == null
+                                ? 'More baseline data needed'
+                                : data.illnessRadar.elevated
+                                    ? 'Several recovery metrics are outside baseline'
+                                    : 'No multi-metric warning pattern detected',
+                            style: Theme.of(context).textTheme.bodySmall,
+                          ),
+                        ],
+                      ),
+                    ),
+                    Text(
+                      data.illnessRadar.score == null
+                          ? '—'
+                          : '${data.illnessRadar.score}%',
+                      style: Theme.of(context).textTheme.titleMedium,
+                    ),
+                  ],
+                ),
               ),
               const SizedBox(height: 14),
               GlassCard(
@@ -1090,9 +1324,13 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
       );
 
   Future<_DashboardData> _loadDashboard(AppDatabase db) async {
-    final sensorRows = await db.recentSensorTicks(limit: 120);
+    final sensorRows = await db.recentSensorTicks(limit: 20000);
     final liveRows = await db.recentRealtimeHeartRates(limit: 3000);
-    final sleepRows = await db.recentSleepEpochs(limit: 100);
+    final sleepRows = await db.recentSleepEpochs(limit: 5000);
+    final vo2Rows = await db.vo2SamplesBetween(
+      DateTime.now().toUtc().subtract(const Duration(days: 90)),
+      DateTime.now().toUtc().add(const Duration(days: 1)),
+    );
     final rates = <int>[
       for (final row in sensorRows)
         if (row['heart_rate_bpm'] is int) row['heart_rate_bpm'] as int,
@@ -1155,14 +1393,79 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
               restingHrBaseline: restingHrBaseline,
             )
             .score;
-    final strain = rates.isEmpty
+    final now = DateTime.now();
+    final todayStartMs =
+        DateTime(now.year, now.month, now.day).toUtc().millisecondsSinceEpoch;
+    final todayRates = <double>[
+      for (final row in sensorRows)
+        if ((row['hardware_timestamp_ms'] as int? ?? 0) >= todayStartMs &&
+            row['heart_rate_bpm'] is int)
+          (row['heart_rate_bpm'] as int).toDouble(),
+      for (final row in liveRows)
+        if ((row['sample_timestamp_ms'] as int? ?? 0) >= todayStartMs &&
+            row['heart_rate_bpm'] is int)
+          (row['heart_rate_bpm'] as int).toDouble(),
+    ];
+    _latestRestingHeartRate = restingHr ?? 55;
+    final strain = _engine.strainIndex(
+      _engine.edwardsTrimp(
+        todayRates,
+        190,
+        restingHeartRate: _latestRestingHeartRate,
+      ),
+    );
+    final temperatureValues = [
+      for (final row in sensorRows)
+        if (row['skin_temperature_c'] is num)
+          (row['skin_temperature_c'] as num).toDouble(),
+    ];
+    final healthTemperatureValues =
+        _healthValues(HealthDataType.BODY_TEMPERATURE)
+            .map((value) => value.$2)
+            .toList();
+    final temperatureHistory = temperatureValues.length >= 3
+        ? temperatureValues
+        : healthTemperatureValues;
+    final temperatureDeviation = temperatureHistory.length < 3
         ? null
-        : _engine.strainIndex(
-            _engine.edwardsTrimp(
-              rates.map((value) => value.toDouble()).toList(),
-              190,
-            ),
+        : _engine.skinTemperatureDeviation(
+            temperatureHistory.first,
+            temperatureHistory.skip(1).toList(),
           );
+    final respirationIntervals = <int>[
+      for (final row in sensorRows.take(100).toList().reversed)
+        ..._rrFromRow(row),
+      ...?_latestHr?.rrIntervalsMs,
+    ];
+    final currentRespiration =
+        _engine.respiratoryRateFromRr(respirationIntervals) ??
+            _healthValue(HealthDataType.RESPIRATORY_RATE);
+    final baselineRespiration = _healthValues(HealthDataType.RESPIRATORY_RATE)
+        .skip(1)
+        .map((value) => value.$2)
+        .toList();
+    final respirationDelta =
+        currentRespiration == null || baselineRespiration.length < 2
+            ? null
+            : currentRespiration - _medianValue(baselineRespiration);
+    final baselineHrvValue =
+        hrvBaseline.length < 2 ? null : _medianValue(hrvBaseline);
+    final restingHrHistory = _healthValues(HealthDataType.RESTING_HEART_RATE)
+        .map((value) => value.$2)
+        .toList();
+    final illnessRadar = _engine.assessMultiMetricIllness(
+      restingHrDeltaBpm: _restingHrDelta(
+        sensorRows,
+        liveRows,
+        restingHrHistory,
+      ),
+      temperatureDeviationC: temperatureDeviation,
+      hrvToBaselineRatio:
+          hrv == null || baselineHrvValue == null || baselineHrvValue <= 0
+              ? null
+              : hrv / baselineHrvValue,
+      respiratoryRateDelta: respirationDelta,
+    );
     final nowMs = DateTime.now().toUtc().millisecondsSinceEpoch;
     final sleepSeconds = sleepRows.fold<int>(0, (total, row) {
       final timestamp = row['hardware_timestamp_ms'] as int?;
@@ -1194,6 +1497,12 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
       recoveryScore: recovery,
       cycleAnalysis: cycleAnalysis,
       strain: strain,
+      hasStrainSamples: todayRates.isNotEmpty,
+      illnessRadar: illnessRadar,
+      vo2MaxSamples: [
+        for (final row in vo2Rows)
+          if (row['vo2_max'] is num) (row['vo2_max'] as num).toDouble(),
+      ],
       sleepHours: sleepHours,
     );
     unawaited(_publishWidgetScores(data));
@@ -1295,13 +1604,8 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
                   allRates.length < 2
               ? null
               : _engine.stressScore(hrvZ: hrvZ, restingHrZ: restingHrZ);
-          final illness = tempDeviation == null || restingHr == null
-              ? null
-              : _engine.illnessRadar(
-                  temperatureDeviationC: tempDeviation,
-                  restingHrZ: restingHrZ,
-                );
-          final balance = _fitnessBalance(liveRows);
+          final illness = data.illnessRadar.score?.toDouble();
+          final balance = _fitnessBalance([...sensorRows, ...liveRows]);
           final balanceSeries = [
             TrendSeries(
               label: 'CTL',
@@ -1370,6 +1674,19 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
                   series: balanceSeries,
                   unit: 'load',
                 ),
+                if (balance.status != null)
+                  Align(
+                    alignment: Alignment.centerLeft,
+                    child: Chip(
+                      avatar: const Icon(Icons.monitor_heart_outlined,
+                          size: 16, color: AppTheme.violet),
+                      label: Text('Training form · ${balance.status}'),
+                    ),
+                  )
+                else
+                  _notice(
+                    'Collect strap heart-rate workouts to calculate training form.',
+                  ),
                 _habitHeatmap(db),
                 _notice(
                   'The journal heatmap shows logged days, not a causal or medical correlation.',
@@ -1395,6 +1712,10 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
                 illness: illness,
                 balance: balance,
               ),
+              if (data.illnessRadar.elevated)
+                _notice(
+                  'Several available metrics have shifted from baseline. This is a wellness signal, not a diagnosis or a guaranteed 24–48 hour forecast.',
+                ),
               const SizedBox(height: 16),
               ClinicalAnalyticsPanel(
                 result: hrvExplorer,
@@ -1514,7 +1835,10 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
     }
     final spo2 = _healthValueByName('oxygen') ??
         _numericField(sevenDaySensorRows, 'spo2_percent');
-    final vo2Values = _healthValuesByName('vo2', cutoff: sevenDayCutoff);
+    final vo2Values = [
+      ...data.vo2MaxSamples,
+      ..._healthValuesByName('vo2', cutoff: sevenDayCutoff),
+    ];
     final vo2 = vo2Values.isEmpty ? _healthValueByName('vo2') : vo2Values.last;
     final balanceText = balance.ctl.isEmpty
         ? 'No load data'
@@ -1667,7 +1991,26 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
   }
 
   Widget _sleepSection(_DashboardData data) {
-    final rows = data.sleepRows.reversed.toList();
+    final cutoffMs = DateTime.now()
+        .toUtc()
+        .subtract(const Duration(hours: 24))
+        .millisecondsSinceEpoch;
+    final rows = data.sleepRows.reversed.where((row) {
+      final at = row['hardware_timestamp_ms'] as int?;
+      return at != null && at >= cutoffMs;
+    }).toList();
+    final sleepWindows = _circadianPlanner.windowsFromEpochs([
+      for (final row in data.sleepRows)
+        if (row['hardware_timestamp_ms'] is int &&
+            row['duration_seconds'] is int)
+          SleepEpochRecord(
+            start: DateTime.fromMillisecondsSinceEpoch(
+              row['hardware_timestamp_ms'] as int,
+              isUtc: true,
+            ).toLocal(),
+            duration: Duration(seconds: row['duration_seconds'] as int),
+          ),
+    ]);
     final totals = <String, int>{};
     for (final row in rows) {
       final stage = (row['stage'] as String? ?? 'Unknown').toLowerCase();
@@ -1789,6 +2132,7 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
         _notice(
           'Sleep stages are shown only when supplied by local records or Health data; this chart does not infer stages.',
         ),
+        CircadianPlannerPanel(sleepWindows: sleepWindows),
       ],
     );
   }
@@ -1872,7 +2216,8 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
   _FitnessBalance _fitnessBalance(List<Map<String, Object?>> rows) {
     final byDay = <String, List<double>>{};
     for (final row in rows) {
-      final timestamp = row['sample_timestamp_ms'] as int?;
+      final timestamp = row['sample_timestamp_ms'] as int? ??
+          row['hardware_timestamp_ms'] as int?;
       final bpm = row['heart_rate_bpm'] as int?;
       if (timestamp == null || bpm == null) continue;
       final day = DateTime.fromMillisecondsSinceEpoch(timestamp, isUtc: true)
@@ -1880,15 +2225,38 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
           .substring(0, 10);
       byDay.putIfAbsent(day, () => []).add(bpm.toDouble());
     }
-    var ctl = 0.0;
-    var atl = 0.0;
+    final today = DateTime.now().toUtc();
+    final lastDay = DateTime.utc(today.year, today.month, today.day);
+    final firstDay = lastDay.subtract(const Duration(days: 89));
+    var ctl = 0.0, atl = 0.0;
     final ctlSpots = <FlSpot>[];
     final atlSpots = <FlSpot>[];
     final tsbSpots = <FlSpot>[];
-    final days = byDay.keys.toList()..sort();
-    for (var index = 0; index < days.length; index++) {
+    final firstDayKey = firstDay.toIso8601String().substring(0, 10);
+    final lastDayKey = lastDay.toIso8601String().substring(0, 10);
+    final hasTrainingData = byDay.entries
+        .where((entry) =>
+            entry.key.compareTo(firstDayKey) >= 0 &&
+            entry.key.compareTo(lastDayKey) <= 0)
+        .any(
+          (entry) =>
+              _engine.edwardsTrimp(
+                entry.value,
+                190,
+                restingHeartRate: _latestRestingHeartRate,
+              ) >
+              0,
+        );
+    for (var index = 0; index < 90; index++) {
+      final date = firstDay.add(Duration(days: index));
+      final key = date.toIso8601String().substring(0, 10);
+      final rates = byDay[key] ?? const <double>[];
       final score = _engine.strainIndex(
-        _engine.edwardsTrimp(byDay[days[index]]!, 190),
+        _engine.edwardsTrimp(
+          rates,
+          190,
+          restingHeartRate: _latestRestingHeartRate,
+        ),
       );
       ctl += (score - ctl) / 42;
       atl += (score - atl) / 7;
@@ -1896,7 +2264,11 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
       atlSpots.add(FlSpot(index.toDouble(), atl));
       tsbSpots.add(FlSpot(index.toDouble(), ctl - atl));
     }
-    return _FitnessBalance(ctlSpots, atlSpots, tsbSpots);
+    final tsb = ctlSpots.isEmpty ? null : ctl - atl;
+    final status = !hasTrainingData || tsb == null
+        ? null
+        : _engine.trainingFormStatus(tsb);
+    return _FitnessBalance(ctlSpots, atlSpots, tsbSpots, status);
   }
 
   List<double> _hrvBaseline(List<Map<String, Object?>> rows) => [
@@ -2452,27 +2824,33 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
 
   void _handlePosition(Position position) {
     if (!_liveWorkoutStarted) return;
-    if (position.accuracy > 40) {
+    final previous = _lastPosition;
+    final segmentMeters = previous == null
+        ? null
+        : Geolocator.distanceBetween(
+            previous.latitude,
+            previous.longitude,
+            position.latitude,
+            position.longitude,
+          );
+    if (!_liveWorkoutCoach.acceptGpsUpdate(
+      accuracyMeters: position.accuracy,
+      speedMetersPerSecond: position.speed,
+      segmentMeters: segmentMeters,
+    )) {
       if (mounted) {
-        setState(() =>
-            _gpsStatus = 'Weak GPS fix · waiting for a more accurate reading.');
+        setState(() => _gpsStatus =
+            'Filtered GPS jitter · waiting for a valid moving fix.');
       }
       return;
     }
-    final previous = _lastPosition;
     if (previous != null) {
-      final segmentMeters = Geolocator.distanceBetween(
-        previous.latitude,
-        previous.longitude,
-        position.latitude,
-        position.longitude,
-      );
       final elapsedSeconds =
           position.timestamp.difference(previous.timestamp).inMilliseconds /
               1000;
-      if (segmentMeters >= 0.5 && segmentMeters <= 200 && elapsedSeconds > 0) {
+      if (segmentMeters != null && elapsedSeconds > 0) {
         _distanceMeters += segmentMeters;
-        if (segmentMeters >= 2 && elapsedSeconds <= 60) {
+        if (elapsedSeconds <= 60) {
           _paceSecondsPerKm = elapsedSeconds * 1000 / segmentMeters;
         }
       }
@@ -2727,7 +3105,6 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
 
   Widget _alarm() {
     final recovery = _latestRecoveryScore;
-    final greenReady = recovery != null && recovery >= _greenThreshold;
     return ListView(
       padding: const EdgeInsets.fromLTRB(16, 8, 16, 24),
       children: [
@@ -2838,17 +3215,15 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
                 ),
                 Text('Minimum recovery score · ${_greenThreshold.round()}'),
                 Slider(
-                  min: 40,
+                  min: 67,
                   max: 90,
-                  divisions: 10,
+                  divisions: 23,
                   value: _greenThreshold,
                   label: _greenThreshold.round().toString(),
                   onChanged: (value) => setState(() => _greenThreshold = value),
                 ),
                 _notice(
-                  greenReady
-                      ? 'Your local estimate meets the threshold. This schedules the selected target as an exact-time alarm.'
-                      : 'Adaptive wake depends on an estimate; the strap can only set an exact-time alarm.',
+                  'The app checks your local Recovery estimate once per minute during the 30 minutes before this target while active. At ${_greenThreshold.round()}% it sends RUN_ALARM; otherwise the exact-time strap alarm remains the fallback.',
                 ),
               ],
             ),
@@ -2875,12 +3250,18 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
           expanded: true,
           label: 'Set strap alarm',
           icon: Icons.alarm_add,
-          onPressed: _ble == null ||
-                  (_alarmMode == AlarmMode.inTheGreen && !greenReady)
-              ? null
-              : () => _run(_setAlarm),
+          onPressed: _ble == null ? null : () => _run(_setAlarm),
+        ),
+        OutlinedButton.icon(
+          onPressed: _ble == null ? null : () => _run(_ble!.readAlarmTime),
+          icon: const Icon(Icons.sync),
+          label: const Text('Read alarm from strap'),
         ),
         const SizedBox(height: 8),
+        _notice(
+          'Single strap tap snoozes for 9 minutes; double tap dismisses the alarm. '
+          'On iOS, an fd4b0002 “Encryption/Authentication insufficient” write needs an OS bond: pair with the official WHOOP app, then reconnect.',
+        ),
         GlassCard(
           padding: const EdgeInsets.all(16),
           child: Column(
@@ -3447,8 +3828,20 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
             trailing: const Icon(Icons.chevron_right),
             onTap: () => setState(() => _coachPage = _CoachPage.reports),
           ),
+          ListTile(
+            contentPadding: EdgeInsets.zero,
+            leading: const Icon(Icons.sync, color: AppTheme.cyan),
+            title: const Text('Lossless strap history sync'),
+            subtitle: const Text('Append verified historical batches locally'),
+            onTap: _ble == null ? null : () => _run(_ble!.startHistoricalSync),
+          ),
           const SizedBox(height: 16),
           Text('Import history', style: Theme.of(context).textTheme.titleLarge),
+          HapticActionButton(
+            label: 'Choose CSV, SQLite, or WHOOP ZIP',
+            icon: Icons.folder_open,
+            onPressed: () => _run(_pickHistoricalImport),
+          ),
           TextField(
             controller: _csv,
             minLines: 4,
@@ -3470,7 +3863,43 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
             }),
           ),
           _notice(
-            'CSV content is archived locally; importing does not yet map provider-specific columns into charts.',
+            'Imports retain source rows locally. CSV provider columns are preserved verbatim so no historical fields are discarded.',
+          ),
+          FutureBuilder<List<Map<String, Object?>>>(
+            future: _db.then((database) => database.recentImportedRows()),
+            builder: (context, snapshot) {
+              if (snapshot.hasError) {
+                return Text(
+                    'Could not read archived imports: ${snapshot.error}');
+              }
+              final rows = snapshot.data ?? const [];
+              if (rows.isEmpty) {
+                return const ListTile(
+                  title: Text('No imported history yet'),
+                  subtitle: Text('Imported source rows stay on this device.'),
+                );
+              }
+              return ExpansionTile(
+                title: Text('Recent archived rows · ${rows.length}'),
+                children: [
+                  for (final row in rows)
+                    ListTile(
+                      dense: true,
+                      title: Text(
+                        DateTime.fromMillisecondsSinceEpoch(
+                          row['imported_at_ms'] as int,
+                          isUtc: true,
+                        ).toLocal().toString(),
+                      ),
+                      subtitle: Text(
+                        row['row_json'] as String,
+                        maxLines: 3,
+                        overflow: TextOverflow.ellipsis,
+                      ),
+                    ),
+                ],
+              );
+            },
           ),
           const SizedBox(height: 12),
           _notice(BiometricsEngine.disclaimer),
@@ -3510,6 +3939,9 @@ class _DashboardData {
     required this.recoveryScore,
     required this.cycleAnalysis,
     required this.strain,
+    required this.hasStrainSamples,
+    required this.illnessRadar,
+    required this.vo2MaxSamples,
     required this.sleepHours,
   });
 
@@ -3522,6 +3954,9 @@ class _DashboardData {
   final int? recoveryScore;
   final CyclePhaseAnalysis? cycleAnalysis;
   final double? strain;
+  final bool hasStrainSamples;
+  final IllnessRadarAssessment illnessRadar;
+  final List<double> vo2MaxSamples;
   final double? sleepHours;
 }
 
@@ -3532,10 +3967,11 @@ class _DailyCycleAccumulator {
 }
 
 class _FitnessBalance {
-  const _FitnessBalance(this.ctl, this.atl, this.tsb);
+  const _FitnessBalance(this.ctl, this.atl, this.tsb, this.status);
   final List<FlSpot> ctl;
   final List<FlSpot> atl;
   final List<FlSpot> tsb;
+  final String? status;
 }
 
 class _RoutePathPainter extends CustomPainter {
